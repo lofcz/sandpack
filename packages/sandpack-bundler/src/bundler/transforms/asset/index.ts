@@ -29,6 +29,16 @@ const MIME_TYPES: Record<string, string> = {
 
 export const ASSET_EXTENSIONS = Object.keys(MIME_TYPES);
 
+/** The MIME type of a binary asset path, or undefined for any other file. */
+export function assetMime(filepath: string): string | undefined {
+  return MIME_TYPES[getExtension(filepath)];
+}
+
+/** The URL an imported asset becomes: its bytes as a base64 data URL. */
+export function assetDataUrl(mime: string, bytes: Uint8Array): string {
+  return `data:${mime};base64,${bytesToBase64(bytes)}`;
+}
+
 const getExtension = (filepath: string): string => {
   const match = /\.([^.]+)$/.exec(filepath);
   return match ? match[1].toLowerCase() : '';
@@ -78,7 +88,7 @@ export class AssetTransformer extends Transformer {
     }
     const contents = await this.bundler.fs.boundContext.fs.promises.readFile(filepath);
     const bytes = contents instanceof Uint8Array ? contents : new Uint8Array(contents as ArrayBuffer);
-    const dataUrl = `data:${mime};base64,${bytesToBase64(bytes)}`;
+    const dataUrl = assetDataUrl(mime, bytes);
 
     return {
       code: `module.exports = ${JSON.stringify(dataUrl)};`,

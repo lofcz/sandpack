@@ -42,6 +42,7 @@ import { emitPerfMarker } from './perfMarkers';
 import { retryFetch, registerImmutableUrlPrefix } from '../utils/fetch'
 import { basename, dirname } from '../utils/path'
 import { FrontmatterParseResult, parseFrontmatter } from './frontmatter';
+import { installProjectFileUrls, ProjectFileUrls } from './projectFiles';
 import { bindContext, CopyOnWrite, InMemory, mount, resolveMountConfig, fs as zenfs } from '@zenfs/core';
 
 export type TransformationQueue = NamedPromiseQueue<Module>;
@@ -162,6 +163,8 @@ export class Bundler {
   fs: CachedFS;
   /** Pre-transpiled artifact seeding/consult/write-through (§5.1, §5.3). */
   artifactStore: ArtifactStore;
+  /** The project's media files as page URLs, for paths the app names at runtime. */
+  private projectFileUrls = new ProjectFileUrls();
   moduleRegistry: ModuleRegistry;
 
   parsedPackageJSON: IPackageJSON | null = null;
@@ -1611,6 +1614,15 @@ export class Bundler {
       this.sideEffectModulePaths = applied;
       // The graph is compiled; scan results it never reached are stale.
       this.bootTranspiles.clear();
+    }
+
+    // The app may name its own pictures at runtime; they load from the bytes the file system holds.
+    try {
+      await this.projectFileUrls.refresh(this.fs);
+      installProjectFileUrls(this.projectFileUrls);
+    } catch (err) {
+      logger.error('Failed mapping project files');
+      logger.error(err);
     }
 
     this.messageBus.sendMessage('state', { state: { transpiledModules: this.transpiledModulesState(entryModule) } });

@@ -52,13 +52,14 @@ const IMAGE_SET = new Set(['image-set', '-webkit-image-set']);
 type Edit = { start: number; end: number; text: string };
 
 /**
- * Rewrite relative `url()` references in a package stylesheet to the package's
- * files. Uses the same tolerant CSS grammar as the loader's analysis and edits
- * only the reference tokens, so every other byte (Tailwind directives, comments,
- * formatting) reaches the loader unchanged and unparseable input is left as is.
- * At-rule preludes (`@import`, `@namespace`) are not parsed, so they never move.
+ * Rewrite `url()` references (and bare image-set() strings) of a stylesheet through
+ * `rewrite`, which returns the reference unchanged to keep it. Uses the same
+ * tolerant CSS grammar as the loader's analysis and edits only the reference
+ * tokens, so every other byte (Tailwind directives, comments, formatting) reaches
+ * the loader unchanged and unparseable input is left as is. At-rule preludes
+ * (`@import`, `@namespace`) are not parsed, so they never move.
  */
-export function rebasePackageCssUrls(source: string, base: PackageCssBase): string {
+export function rewriteCssUrls(source: string, rewrite: (url: string) => string): string {
   if (!/url|image-set/i.test(source)) return source;
   const edits: Edit[] = [];
   try {
@@ -67,11 +68,11 @@ export function rebasePackageCssUrls(source: string, base: PackageCssBase): stri
       if (!node.loc) return;
       let text: string | null = null;
       if (node.type === 'Url') {
-        const url = rebasePackageUrl(node.value, base);
+        const url = rewrite(node.value);
         if (url !== node.value) text = generate({ type: 'Url', value: url });
       } else if (node.type === 'String' && this.function && IMAGE_SET.has(this.function.name.toLowerCase())) {
         // A bare string directly inside image-set() is an image; type("…") is not.
-        const url = rebasePackageUrl(node.value, base);
+        const url = rewrite(node.value);
         if (url !== node.value) text = generate({ type: 'String', value: url });
       }
       if (text !== null) edits.push({ start: node.loc.start.offset, end: node.loc.end.offset, text });
@@ -83,4 +84,9 @@ export function rebasePackageCssUrls(source: string, base: PackageCssBase): stri
     source = source.slice(0, edit.start) + edit.text + source.slice(edit.end);
   }
   return source;
+}
+
+/** Rewrite relative `url()` references in a package stylesheet to the package's files. */
+export function rebasePackageCssUrls(source: string, base: PackageCssBase): string {
+  return rewriteCssUrls(source, (url) => rebasePackageUrl(url, base));
 }

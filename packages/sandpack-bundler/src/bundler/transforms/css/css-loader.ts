@@ -6,6 +6,7 @@ import { extractModuleSpecifierParts, isModuleSpecifier } from '../../../resolve
 import { join as joinPaths } from '../../../utils/path';
 import { ITranspilationContext, ITranspilationResult } from '../Transformer';
 import { shapeCssEngineError } from './css-error';
+import { inlineProjectCssUrls } from '../../projectFiles';
 import { packageCssBase, rebasePackageCssUrls } from './package-urls';
 
 let initPromise: Promise<void> | null = null;
@@ -120,6 +121,7 @@ export default async function cssLoader(ctx: ITranspilationContext): Promise<ITr
           // Each file's url()s are relative to that file; bundling keeps them verbatim.
           const packageBase = packageCssBase(filePath, ctx.module.bundler.moduleRegistry);
           if (packageBase) source = rebasePackageCssUrls(source, packageBase);
+          else source = await inlineProjectCssUrls(source, filePath, ctx.module.bundler.fs);
           const analysis = analyzeCss(source);
           analyses.set(filePath, analysis);
           return analysis.resolverCss;
