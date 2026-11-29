@@ -1,6 +1,6 @@
 {
   "name": "@lofcz/sandpack-client",
-  "version": "2.21.1",
+  "version": "2.21.2",
   "description": "Fork of @codesandbox/sandpack-client with ZenFS / immutable-fetch patches for sciobot",
   "keywords": [],
   "repository": {
