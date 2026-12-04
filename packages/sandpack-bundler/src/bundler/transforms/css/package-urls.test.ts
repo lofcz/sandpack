@@ -1,7 +1,8 @@
-// Runs the real CSS loader and WASM engine: under Node, lightningcss-wasm resolves to its Node build.
+// Stylesheets that import others run the real CSS loader and WASM engine: under Node, lightningcss-wasm resolves to its Node build.
 import { CSSTransformer } from './index';
 import { packageCssBase, rebasePackageCssUrls, rebasePackageUrl } from './package-urls';
 import { ITranspilationContext } from '../Transformer';
+import { ProjectFileUrls } from '../../projectFiles';
 
 const registry = {
   modules: new Map([
@@ -29,7 +30,8 @@ function context(filepath: string, code: string, files: Record<string, string> =
       filepath,
       bundler: {
         moduleRegistry: registry,
-        fs: { readFileAsync: async (path: string) => files[path] },
+        projectFileUrls: new ProjectFileUrls(),
+        fs: { readFileAsync: async (path: string) => files[path], isFileAsync: async () => false },
         // As Bundler.resolveAsync: a relative specifier is relative to the importing file.
         resolveAsync: async (specifier: string, importer: string) =>
           specifier.startsWith('/') ? specifier : new URL(specifier, `file://${importer}`).pathname,
@@ -38,18 +40,27 @@ function context(filepath: string, code: string, files: Record<string, string> =
   } as unknown as ITranspilationContext;
 }
 
-async function compile(ctx: ITranspilationContext): Promise<string> {
-  const result = await new CSSTransformer().transform(ctx, {});
+async function compile(ctx: ITranspilationContext, engine?: string[]): Promise<string> {
+  const transformer = new CSSTransformer();
+  const getLoader = transformer.getLoader.bind(transformer);
+  transformer.getLoader = () => {
+    engine?.push('engine');
+    return getLoader();
+  };
+  const result = await transformer.transform(ctx, {});
   if (result instanceof Error) throw result;
   return result.code;
 }
 
-it('points fontsource url()s at the resolved package version (prod chat 1a119235)', async () => {
-  const code = await compile(context('/node_modules/@fontsource/unifrakturmaguntia/400.css', FONTSOURCE));
+it('points fontsource url()s at the resolved package version, without the CSS engine (prod chat 1a119235)', async () => {
+  const engine: string[] = [];
+  const code = await compile(context('/node_modules/@fontsource/unifrakturmaguntia/400.css', FONTSOURCE), engine);
   const base = 'https://unpkg.com/@fontsource/unifrakturmaguntia@5.2.8/files/unifrakturmaguntia-latin-400-normal';
-  expect(code).toContain(`url("${base}.woff2") format("woff2")`);
-  expect(code).toContain(`url("${base}.woff") format("woff")`);
-  expect(code).not.toContain('url("./files');
+  expect(code).toContain(`url(${base}.woff2) format('woff2')`);
+  expect(code).toContain(`url(${base}.woff) format('woff')`);
+  expect(code).not.toContain('./files');
+  // Nothing is left to resolve once the references are placed.
+  expect(engine).toEqual([]);
 });
 
 it('rebases package stylesheets imported from app CSS against their own directory', async () => {

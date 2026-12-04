@@ -164,7 +164,8 @@ export class Bundler {
   /** Pre-transpiled artifact seeding/consult/write-through (§5.1, §5.3). */
   artifactStore: ArtifactStore;
   /** The project's media files as page URLs, for paths the app names at runtime. */
-  private projectFileUrls = new ProjectFileUrls();
+  // Shared with the stylesheet transform, which names project files by these URLs.
+  readonly projectFileUrls = new ProjectFileUrls();
   moduleRegistry: ModuleRegistry;
 
   parsedPackageJSON: IPackageJSON | null = null;

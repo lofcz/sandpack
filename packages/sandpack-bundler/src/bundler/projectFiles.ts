@@ -1,6 +1,6 @@
 import { APP_ROOT, underAppRoot } from '../fsLayout';
 import type { CachedFS } from '../FileSystem/CachedFS';
-import { assetDataUrl, assetMime } from './transforms/asset';
+import { assetMime } from './transforms/asset';
 import { rewriteCssUrls } from './transforms/css/package-urls';
 
 /**
@@ -27,12 +27,18 @@ export function projectAssetPath(url: string, from: string): string | null {
 type ProjectFileReader = Pick<CachedFS, 'isFileAsync' | 'readBytesAsync'>;
 
 /**
- * An app stylesheet's `url()`s that name project files, as those files' data
- * URLs: the same URL `import font from './font.woff2'` gives. The preview
- * injects stylesheets into its own page, where a relative `url()` would
- * resolve against the bundler, not the project.
+ * An app stylesheet's `url()`s that name project files, as page URLs of those
+ * files. The preview injects stylesheets into its own page, where a relative
+ * `url()` would resolve against the bundler, not the project. The stylesheet
+ * keeps its size whatever the files weigh, and the page loads only the files it
+ * uses: of a kit's nine font faces, the ones the material is set in.
  */
-export async function inlineProjectCssUrls(source: string, filePath: string, fs: ProjectFileReader): Promise<string> {
+export async function linkProjectCssUrls(
+  source: string,
+  filePath: string,
+  fs: ProjectFileReader,
+  urls: ProjectFileUrls,
+): Promise<string> {
   const wanted = new Set<string>();
   rewriteCssUrls(source, (url) => {
     const path = projectAssetPath(url, filePath);
@@ -40,14 +46,20 @@ export async function inlineProjectCssUrls(source: string, filePath: string, fs:
     return url;
   });
   if (wanted.size === 0) return source;
-  const urls = new Map<string, string>();
+  const linked = new Map<string, string>();
   for (const path of wanted) {
-    if (await fs.isFileAsync(path)) urls.set(path, assetDataUrl(assetMime(path)!, await fs.readBytesAsync(path)));
+    const url = await urls.hold(path, fs);
+    if (url) linked.set(path, url);
   }
   return rewriteCssUrls(source, (url) => {
     const path = projectAssetPath(url, filePath);
-    return (path && urls.get(path)) || url;
+    return (path && linked.get(path)) || url;
   });
+}
+
+interface ProjectFile {
+  bytes: Uint8Array;
+  url: string;
 }
 
 /**
@@ -57,20 +69,43 @@ export async function inlineProjectCssUrls(source: string, filePath: string, fs:
  * file system already holds; a file keeps its URL until its bytes change.
  */
 export class ProjectFileUrls {
-  private files = new Map<string, { bytes: Uint8Array; url: string }>();
+  private files = new Map<string, ProjectFile>();
+  // URLs written into compiled stylesheets. A stylesheet is not compiled again
+  // when a file it names changes, so its URLs stay valid for the life of the page.
+  private held = new Set<string>();
+
+  private fileOf(path: string, mime: string, bytes: Uint8Array): ProjectFile {
+    const known = this.files.get(path);
+    if (known && known.bytes === bytes) return known;
+    return { bytes, url: URL.createObjectURL(new Blob([bytes as BlobPart], { type: mime })) };
+  }
+
+  private release(file: ProjectFile): void {
+    if (!this.held.has(file.url)) URL.revokeObjectURL(file.url);
+  }
+
+  /** The page URL of the project media file at `path` for a stylesheet to keep, or null when there is no such file. */
+  async hold(path: string, fs: ProjectFileReader): Promise<string | null> {
+    const mime = assetMime(path);
+    if (!mime || !(await fs.isFileAsync(path))) return null;
+    const known = this.files.get(path);
+    const file = this.fileOf(path, mime, await fs.readBytesAsync(path));
+    if (known && known !== file) this.release(known);
+    this.files.set(path, file);
+    this.held.add(file.url);
+    return file.url;
+  }
 
   async refresh(fs: CachedFS): Promise<void> {
     const entries = (await fs.boundContext.fs.promises.readdir(APP_ROOT, { recursive: true })) as string[];
-    const next = new Map<string, { bytes: Uint8Array; url: string }>();
+    const next = new Map<string, ProjectFile>();
     for (const entry of entries) {
       const path = underAppRoot(`/${entry}`);
       const mime = assetMime(path);
       if (!mime || path.includes('/node_modules/') || !(await fs.isFileAsync(path))) continue;
-      const bytes = await fs.readBytesAsync(path);
-      const known = this.files.get(path);
-      next.set(path, known && known.bytes === bytes ? known : { bytes, url: URL.createObjectURL(new Blob([bytes as BlobPart], { type: mime })) });
+      next.set(path, this.fileOf(path, mime, await fs.readBytesAsync(path)));
     }
-    for (const [path, file] of this.files) if (next.get(path) !== file) URL.revokeObjectURL(file.url);
+    for (const [path, file] of this.files) if (next.get(path) !== file) this.release(file);
     this.files = next;
   }
 
