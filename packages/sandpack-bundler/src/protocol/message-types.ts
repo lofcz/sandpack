@@ -51,6 +51,8 @@ export interface IInitConfig {
   // Optional — absent until the host wires delivery; reads then cross the Port as
   // before. `content` is text for source, bytes for the package msgpack.
   fsSnapshot?: Array<{ path: string; content: string | Uint8Array }>;
+  /** Complete `/app`-rooted path listing at boot for local negative `isFile` lookups. */
+  appPaths?: string[];
 }
 
 export type BundlerStatus =

@@ -21,7 +21,7 @@ test('the sanctioned worker-URL idiom survives intact (URL construction preserve
   const { code } = await transform(
     `new Worker(new URL('./engine.ts', import.meta.url), { type: 'module' });`
   );
-  assert.ok(code.includes(`new URL('./engine.ts', ${IMPORT_META_GLOBAL}.url)`), `emitted: ${code}`);
+  assert.match(code, new RegExp(`new URL\\(['"]\\./engine\\.ts['"], \\$ir_import_meta\\.url\\)`), `emitted: ${code}`);
 });
 
 test('bundler-specific reads become honest undefined member access', async () => {

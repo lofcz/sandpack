@@ -81,5 +81,5 @@ test('row 2, wasm-pack shape: fetch(new URL(...)) stays a plain global fetch cal
     filepath: '/app/src/loader.ts',
     config: PLAIN_BABEL_CONFIG,
   });
-  assert.match(code, new RegExp(`fetch\\(new URL\\('\\./add\\.wasm', ${esc(META_URL)}\\)\\)`));
+  assert.match(code, new RegExp(`fetch\\(new URL\\(['"]\\./add\\.wasm['"], ${esc(META_URL)}\\)\\)`));
 });

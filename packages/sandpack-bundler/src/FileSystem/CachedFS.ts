@@ -39,6 +39,11 @@ export class CachedFS {
   private fileCache: Map<string, string> = new Map();
   private bytesCache: Map<string, Uint8Array> = new Map();
   private isFileCache: Map<string, boolean> = new Map();
+  // Complete `/app` file-path listing supplied at boot so extension probes
+  // (`App.js`, `App.jsx`, `App.ts`, `App/index.js`, ...) for absent files resolve
+  // synchronously in memory without crossing the ZenFS MessagePort. Cleared on
+  // any post-boot `/app` mutation so newly added files are always seen.
+  private knownAppPaths: Set<string> | null = null;
   // In-flight reads, keyed by path: concurrent reads of the SAME path share one
   // underlying `boundContext` read. Without this, N concurrent reads of one file
   // (e.g. every node_modules resolution reading the same package.json under the
@@ -116,6 +121,7 @@ export class CachedFS {
       this.fileCache.delete(normalized);
       this.bytesCache.delete(normalized);
       this.isFileCache.delete(normalized);
+      if (normalized.startsWith('/app/')) this.knownAppPaths = null;
       this.pendingChanges.add(normalized);
       this.onFileChangedEmitter.fire({ path: normalized, eventType: 'change' });
     }
@@ -199,6 +205,21 @@ export class CachedFS {
     return snapshot.length;
   }
 
+  /**
+   * Record the complete set of `/app`-rooted file paths present at boot so
+   * `isFileAsync('/app/...')` for non-existent extension candidates resolves
+   * locally without crossing the ZenFS MessagePort.
+   */
+  hydrateAppPaths(paths: string[]): void {
+    const known = new Set<string>();
+    for (const p of paths) {
+      const normalized = p.startsWith('/') ? p : `/${p}`;
+      known.add(normalized);
+      this.isFileCache.set(normalized, true);
+    }
+    this.knownAppPaths = known;
+  }
+
   async readFileAsync(path: string): Promise<string> {
     const cached = this.fileCache.get(path);
     if (cached !== undefined) {
@@ -260,6 +281,11 @@ export class CachedFS {
     const cached = this.isFileCache.get(path);
     if (cached !== undefined) {
       return cached;
+    }
+
+    if (this.knownAppPaths !== null && path.startsWith('/app/') && !this.knownAppPaths.has(path)) {
+      this.isFileCache.set(path, false);
+      return false;
     }
 
     try {

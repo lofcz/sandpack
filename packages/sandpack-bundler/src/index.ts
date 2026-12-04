@@ -1,6 +1,7 @@
 // Cache-bust marker: force a new entry hash when deploying to Priprava so
 // browsers cannot keep a stale index.html → missing sandpack-bundler.*.js.
 // rev: 20260725-precompiled-esm-guard
+import './polyfills/coreJsTargets';
 import { fs, mount, umount, configure, resolveMountConfig, bindContext } from '@zenfs/core';
 import { Port } from '@zenfs/core/backends/port.js';
 
@@ -362,9 +363,12 @@ class SandpackInstance {
       // eslint-disable-next-line no-console
       console.info(`[ir-perf:hydrate] warmed ${n} files from the host snapshot`);
     }
+    if (initConfig.appPaths?.length) {
+      this.bundler.fs.hydrateAppPaths(initConfig.appPaths);
+    }
 
-    // Kick off the initial compile.
-    this.compileDebouncer.debounce(() => this.runCompile());
+    // Kick off the initial compile immediately (no 50 ms edit debounce on cold boot).
+    void this.runCompile();
   }
 
   // SDK_PACKAGING_SPEC §6 — announce the wire protocol the SDK speaks so the host

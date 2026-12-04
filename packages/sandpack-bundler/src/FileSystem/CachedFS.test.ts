@@ -279,4 +279,19 @@ describe('CachedFS — batch hydration (R3-49b)', () => {
     expect(await fs.readBytesAsync('/app/pkg.msgpack')).toEqual(new Uint8Array([9]));
     expect(readFile).toHaveBeenCalledTimes(1);
   });
+
+  it('serves negative /app isFileAsync lookups locally after hydrateAppPaths and resets on /app change', async () => {
+    const stat = rs.fn(async () => ({ isFile: () => true }));
+    const { context } = makeContext({ stat });
+    const fs = new CachedFS(context);
+
+    fs.hydrateAppPaths(['/app/src/App.tsx']);
+    expect(await fs.isFileAsync('/app/src/App.tsx')).toBe(true);
+    expect(await fs.isFileAsync('/app/src/App.js')).toBe(false);
+    expect(stat).not.toHaveBeenCalled();
+
+    fs.markChanged(['/app/src/NewFile.ts']);
+    expect(await fs.isFileAsync('/app/src/NewFile.ts')).toBe(true);
+    expect(stat).toHaveBeenCalledTimes(1);
+  });
 });

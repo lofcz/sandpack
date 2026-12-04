@@ -36,6 +36,23 @@ function loadWorker() {
     TextEncoder,
     TextDecoder,
     URL,
+    WebAssembly,
+    Uint8Array,
+    Int32Array,
+    DataView,
+    ArrayBuffer,
+    location: { href: 'https://worker.local/babel-worker.js' },
+    fetch: async (u) => {
+      const name = new URL(String(u)).pathname.replace(/^.*\//, '');
+      const buf = readFileSync(resolve(WORKER_DIR, name));
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => (name.endsWith('.wasm') ? 'application/wasm' : 'application/javascript') },
+        arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+        clone() { return this; },
+      };
+    },
     atob: (s) => Buffer.from(s, 'base64').toString('binary'),
     btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
     performance,
@@ -136,7 +153,7 @@ export const Counter = (props: {start: number}) => {
 
   assert.ok(code.length > 0, 'worker returned empty code');
   assert.doesNotMatch(code, /:\s*number/, 'TypeScript annotations were not stripped');
-  assert.match(code, /createElement|_jsx/, 'JSX was not compiled');
+  assert.match(code, /createElement|\.jsx\b|_jsx/, 'JSX was not compiled');
   assert.ok(depsArr.includes('react'), `dep collection failed (got ${JSON.stringify(depsArr)})`);
 
   close();

@@ -85,7 +85,7 @@ test('a position in the wrapped module maps to its source line', async () => {
   for (const [needle, sourceLine] of [
     ['throw new Error', 5],
     ['function App()', 3],
-    ['(0, _react.useState)(0)', 4],
+    ['.useState)(0)', 4],
   ]) {
     const line = lines.findIndex((text) => text.includes(needle));
     assert.ok(line > 0, `${needle} not found in the output`);

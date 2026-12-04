@@ -103,6 +103,11 @@ export class SandpackRuntime extends SandpackClient {
   private babelWorker: Worker | null = null;
   /** The worker whose port the registered frame holds; null while only warming. */
   private connectedBabelWorker: Worker | null = null;
+  /** Boot-time text snapshot + `/app` path list shared by worker prewarm and `register-frame`. */
+  private bootSnapshotPromise: Promise<{
+    fileNames: string[];
+    fsSnapshot: FsSnapshot;
+  }> | null = null;
   /** Deadline for the page of the latest navigation to boot. */
   private bootDeadline: ReturnType<typeof setTimeout> | null = null;
   /**
@@ -597,9 +602,11 @@ export class SandpackRuntime extends SandpackClient {
     // Download and initialize the compiler alongside the iframe bootstrap.
     // Only an authorized register-frame handshake receives its MessagePort;
     // warming the parent-owned worker grants the document no capabilities.
+    this.bootSnapshotPromise = null;
     if (this.options.babelWorkerURL) {
       try {
         this.babelWorker = this.spawnBabelWorker(this.options.babelWorkerURL);
+        this.prewarmBabelWorker(this.babelWorker);
       } catch {
         // Registration retries and reports the normal worker creation error.
       }
@@ -721,6 +728,77 @@ export class SandpackRuntime extends SandpackClient {
    * `register-frame` handshake (see the `initialized` handler) instead of a
    * `compile` message, since the bundler now self-watches the filesystem.
    */
+  private collectBootSnapshot(): Promise<{
+    fileNames: string[];
+    fsSnapshot: FsSnapshot;
+  }> {
+    if (!this.bootSnapshotPromise) {
+      const fs = this.sandboxSetup.fs;
+      const MAX_SNAPSHOT_BYTES = 512 * 1024;
+      const TEXT_EXT_RE = /\.(?:[cm]?[jt]sx?|css|json|html?|mdx?|svg)$/i;
+      this.bootSnapshotPromise = (async () => {
+        const fileNames = await fs.list();
+        const fsSnapshot: FsSnapshot = [];
+        await Promise.all(
+          fileNames.map(async (rawPath) => {
+            const norm = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+            if (norm.startsWith("/node_modules/") || !TEXT_EXT_RE.test(norm)) {
+              return;
+            }
+            try {
+              const content = await fs.readFile(rawPath);
+              if (
+                typeof content === "string" &&
+                content.length <= MAX_SNAPSHOT_BYTES
+              ) {
+                fsSnapshot.push({ path: `/app${norm}`, content });
+              }
+            } catch {
+              // Binary or unreadable entry — leave to lazy Port read.
+            }
+          }),
+        );
+        return { fileNames, fsSnapshot };
+      })();
+    }
+    return this.bootSnapshotPromise;
+  }
+
+  private prewarmBabelWorker(worker: Worker): void {
+    const tmpl = this.sandboxSetup.template;
+    if (tmpl && !/react/i.test(tmpl)) {
+      return;
+    }
+    const REFRESH_RE = /^(?!\/node_modules\/).*\.((m|c)?jsx?|tsx)$/i;
+    const COVERED_RE = /\.(m|c)?(t|j)sx?$/;
+    const REACT_REFRESH_CONFIG = {
+      presets: [["react", { runtime: "automatic" }]],
+      plugins: [["react-refresh/babel", { skipEnvCheck: true }]],
+    };
+    const PLAIN_CONFIG = {
+      presets: [["react", { runtime: "automatic" }]],
+    };
+    void this.collectBootSnapshot()
+      .then(({ fsSnapshot }) => {
+        if (this.destroyed || this.babelWorker !== worker) return;
+        const files: Array<{ code: string; filepath: string; config: unknown }> = [];
+        for (const entry of fsSnapshot) {
+          if (typeof entry.content !== "string") continue;
+          if (entry.content.startsWith("/* @sandpack-raw-cjs */")) continue;
+          const fp = entry.path;
+          if (REFRESH_RE.test(fp)) {
+            files.push({ code: entry.content, filepath: fp, config: REACT_REFRESH_CONFIG });
+          } else if (COVERED_RE.test(fp) && !fp.endsWith(".d.ts")) {
+            files.push({ code: entry.content, filepath: fp, config: PLAIN_CONFIG });
+          }
+        }
+        if (files.length > 0) {
+          worker.postMessage({ type: "prewarm", id: this.initializationVersion, files });
+        }
+      })
+      .catch(() => undefined);
+  }
+
   private async computeInitConfig(): Promise<{
     hostControlledRefresh: boolean;
     template?: string;
@@ -730,6 +808,7 @@ export class SandpackRuntime extends SandpackClient {
     dirtyPaths?: string[];
     distrustArtifacts?: boolean;
     fsSnapshot?: FsSnapshot;
+    appPaths?: string[];
     region?: string;
     packageJSON?: Record<string, unknown>;
   }> {
@@ -792,10 +871,17 @@ export class SandpackRuntime extends SandpackClient {
     }
 
     // getTemplate only reads Object.keys(modules) to match on file paths, so
-    // a file-name -> true map is all it needs.
-    const fileNames = await fs.list();
+    // a file-name -> true map is all it needs. Reuse the boot snapshot so we
+    // hydrate CachedFS with both file contents and the complete `/app` path list.
+    const { fileNames, fsSnapshot: autoSnapshot } =
+      await this.collectBootSnapshot();
     const fileNameMap = Object.fromEntries(
       fileNames.map((p) => [p, true] as const),
+    );
+    const appPaths = fileNames.map((p) =>
+      p.startsWith("/app/")
+        ? p
+        : `/app${p.startsWith("/") ? p : `/${p}`}`,
     );
 
     return {
@@ -819,9 +905,12 @@ export class SandpackRuntime extends SandpackClient {
       // tampered artifact for this commit. Absent/false ⇒ artifacts trusted.
       distrustArtifacts: this.options.distrustArtifacts,
       // R3-49b batch-hydration snapshot, forwarded verbatim into register-frame so
-      // the bundler hydrates its read caches before the first compile. Absent ⇒
-      // reads cross the Port as before.
-      fsSnapshot: this.options.fsSnapshot,
+      // the bundler hydrates its read caches before the first compile. Defaults to
+      // the host's auto-collected text snapshot when caller omits an explicit one.
+      fsSnapshot:
+        this.options.fsSnapshot ?? (autoSnapshot.length > 0 ? autoSnapshot : undefined),
+      // Complete `/app` path listing for local negative `isFileAsync` lookups.
+      appPaths: appPaths.length > 0 ? appPaths : undefined,
       // The chrome region this frame occupies (R3-114), forwarded verbatim into
       // register-frame so the bundler surfaces it on the runtime global for the
       // SDK's getRegion(). Absent ⇒ the app reads no region.

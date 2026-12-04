@@ -68,6 +68,8 @@ export class IFrameParentMessageBus {
         // R3-49b batch-hydration snapshot of the mounted tree; absent until the
         // host wires delivery.
         fsSnapshot: data.fsSnapshot,
+        // Complete `/app` file-path listing at boot for negative `isFile` lookups.
+        appPaths: data.appPaths,
       };
       this.initConfig = config;
       const configResolvers = this.initConfigResolvers;

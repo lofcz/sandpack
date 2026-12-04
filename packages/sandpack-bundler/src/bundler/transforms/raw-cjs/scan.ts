@@ -126,7 +126,12 @@ export function scanCjsModule(source: string): CjsScan {
   return { requires: [...requires], isEsm };
 }
 
+export const RAW_CJS_DIRECTIVE = '/* @sandpack-raw-cjs */';
+
 export function isPassthroughCjs(filepath: string, source: string): boolean {
+  if (source.startsWith(RAW_CJS_DIRECTIVE) && /\.(?:js|cjs)$/i.test(filepath)) {
+    return !scanCjsModule(source).isEsm;
+  }
   if (!filepath.startsWith('/node_modules/') || !/\.(?:js|cjs)$/i.test(filepath)) return false;
   return !scanCjsModule(source).isEsm;
 }

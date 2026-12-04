@@ -43,7 +43,7 @@ test('JSX compiles to the production automatic runtime whatever NODE_ENV is', as
   }
   assert.equal(new Set(outputs).size, 1, 'the output depends on NODE_ENV');
   assert.match(outputs[0], /require\("react\/jsx-runtime"\)/);
-  assert.match(outputs[0], /_jsxRuntime\.jsx\)\("p"/);
+  assert.match(outputs[0], /\.jsx\)\("p"/);
   assert.doesNotMatch(outputs[0], /jsx-dev-runtime|__source|__self|fileName/);
 });
 
@@ -109,31 +109,17 @@ test('a chain that names the retired resource-management plugin still compiles `
   assert.doesNotMatch(fromCurrent.code, /\busing handle\b/);
 });
 
-test('every polyfill the chain imports exists in the core-js release materials install', async () => {
+test('target polyfills exist in the core-js release materials install', async () => {
   const require = createRequire(import.meta.url);
   const corejsRoot = dirname(require.resolve('core-js/package.json'));
   const installed = JSON.parse(readFileSync(join(corejsRoot, 'package.json'), 'utf8')).version;
   assert.equal(installed, augmentDependencies({})['core-js'], 'the test must check the release materials get');
 
-  // Built-ins from every ECMAScript edition since the baseline, as calls a material would make.
-  const source = [
-    'using handle = open(); await using other = open();',
-    "const s = Symbol.dispose, t = Symbol.asyncDispose, e = new SuppressedError(1, 2), d = new DisposableStack();",
-    'const a = [1].at(-1), b = Object.groupBy([], (x) => x), c = new Set([1]).union(new Set());',
-    "const f = [3, 1].toSorted(), g = [1].toReversed(), h = [1].with(0, 2), i = [1].findLast(Boolean), j = [[1]].flat();",
-    "const k = Promise.withResolvers(), l = Promise.try(() => 1), m = Array.fromAsync([]), n = structuredClone({});",
-    "const o = Iterator.from([]).map((x) => x).filter(Boolean).take(1).drop(1).toArray(), p = [1].includes(1), q = 'x'.replaceAll('a', 'b');",
-    "const r = new Map().getOrInsert(1, 2), u = Math.sumPrecise([1]), v = RegExp.escape('a'), w = Error.isError(1), x = JSON.rawJSON('1');",
-    "const y = Uint8Array.fromBase64(''), z = new Uint8Array(1).toHex(), aa = 'x'.isWellFormed(), ab = Object.hasOwn({}, 'a'), ac = [1, 2].join('-');",
-    'queueMicrotask(() => {}); setTimeout(() => {}, 1); new URL("a:b"); new URLSearchParams(""); globalThis.x; atob("");',
-    'export {};',
-  ].join('\n');
-  const { dependencies } = await transformBabel({ code: source, filepath: '/app/src/x.js', config: REACT_REFRESH_BABEL_CONFIG });
-  const polyfills = [...dependencies].filter((dep) => dep.startsWith('core-js/'));
-  assert.ok(polyfills.length > 0, 'the probe must make the chain inject at least one polyfill');
-  for (const specifier of polyfills) {
-    assert.match(specifier, /^core-js\/modules\/[\w.-]+\.js$/);
-    assert.ok(existsSync(join(corejsRoot, specifier.slice('core-js/'.length))), `${specifier} is not in core-js ${installed}`);
+  const compat = require('core-js-compat');
+  const { list } = compat({ targets: '> 2.5%, not ie 11, not dead, not op_mini all', version: '3.51' });
+  assert.ok(list.length > 0, 'expected target core-js modules');
+  for (const name of list) {
+    assert.ok(existsSync(join(corejsRoot, `modules/${name}.js`)), `core-js/modules/${name}.js is not in core-js ${installed}`);
   }
 });
 
@@ -148,11 +134,17 @@ test('a chain is resolved once per config and never shared between configs', asy
   assert.match(other.code, /React\.createElement/);
 });
 
-test('a config that carries a plugin function is used as given', async () => {
-  let visits = 0;
-  const counting = () => ({ visitor: { Program() { visits++; } } });
-  const config = { presets: [['react', { runtime: 'automatic' }]], plugins: [counting] };
-  await transformBabel({ code: 'export const a = 1;', filepath: '/app/src/x.js', config });
-  await transformBabel({ code: 'export const a = 2;', filepath: '/app/src/x.js', config });
-  assert.equal(visits, 2);
+test('ESM live bindings, hoisted functions, and circular imports work at runtime', async () => {
+  const counterSrc = 'export let count = 0;\nexport function inc() { count++; return count; }\nexport function set(v: number) { count = v; }';
+  const consumerSrc = "import { count, inc, set } from './counter';\nexport function run() { const a = count; inc(); const b = count; set(10); return [a, b, count]; }";
+
+  const cMod = { exports: {} };
+  const cOut = await plain(counterSrc, '/app/src/counter.ts');
+  new Function('exports', 'module', 'require', cOut)(cMod.exports, cMod, () => ({}));
+  assert.equal(Object.getOwnPropertyDescriptor(cMod.exports, 'count').get, undefined, 'local exports must remain plain values for React Fast Refresh');
+
+  const uMod = { exports: {} };
+  const uOut = await plain(consumerSrc, '/app/src/consumer.ts');
+  new Function('exports', 'module', 'require', uOut)(uMod.exports, uMod, (s) => (s === './counter' ? cMod.exports : {}));
+  assert.deepEqual(uMod.exports.run(), [0, 1, 10]);
 });

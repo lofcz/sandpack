@@ -1,6 +1,6 @@
 {
   "name": "@lofcz/transpiler",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "description": "The single source of truth for immediately.run's per-file transform chain (MDX + Babel + react-refresh), shared byte-for-byte between the browser sandbox bundler and the CLI's pre-transpiled-artifact emitter.",
   "license": "MIT",
   "repository": {
@@ -32,12 +32,13 @@
   },
   "files": [
     "dist",
-    "worker"
+    "worker",
+    "wasm"
   ],
   "sideEffects": false,
   "scripts": {
     "gen:version": "node scripts/gen-version.mjs",
-    "prebuild": "node scripts/gen-version.mjs",
+    "prebuild": "node scripts/gen-version.mjs && node scripts/sync-worker-wasm.mjs",
     "build": "rslib build",
     "dev": "rslib build --watch",
     "typecheck": "tsc --noEmit",
@@ -48,7 +49,6 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@babel/standalone": "8.1.4",
     "@immediately-run/mdx-plugins": "^0.8.0",
     "@immediately-run/worker-transport": "^0.1.0",
     "@mdx-js/mdx": "3.1.1",

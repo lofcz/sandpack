@@ -96,17 +96,32 @@ function openStore(): TransformStore | undefined {
     });
     return database;
   };
+  // Hot in-memory layer in front of IndexedDB so host-prewarmed files and
+  // repeated lookups within one worker lifetime avoid IDB round-trips.
+  const MAX_MEM_ENTRIES = 256;
+  const mem = new Map<string, BabelTransformResult>();
+  const remember = (key: string, result: BabelTransformResult) => {
+    if (mem.size >= MAX_MEM_ENTRIES) {
+      const oldest = mem.keys().next().value;
+      if (oldest !== undefined) mem.delete(oldest);
+    }
+    mem.set(key, result);
+  };
   return {
     async get(key) {
+      const hot = mem.get(key);
+      if (hot) return hot;
       const opened = await open();
       const entry = (await settled(opened.transaction(STORE).objectStore(STORE).get(key))) as Entry | undefined;
       if (!entry) return undefined;
+      remember(key, entry.result);
       if (Date.now() - entry.used > TOUCH_INTERVAL_MS) {
         opened.transaction(STORE, 'readwrite').objectStore(STORE).put({ ...entry, used: Date.now() });
       }
       return entry.result;
     },
     async set(key, result) {
+      remember(key, result);
       const entry: Entry = { key, result, chars: result.code.length, used: Date.now() };
       await settled((await open()).transaction(STORE, 'readwrite').objectStore(STORE).put(entry));
     },

@@ -44,6 +44,9 @@ export class ReactPreset extends Preset {
 
   mapTransformers(module: Module): Array<[string, any]> {
     if (/^(?!\/node_modules\/).*\.(((m|c)?jsx?)|tsx|mdx?)$/i.test(module.filepath)) {
+      if (isPassthroughCjs(module.filepath, module.source)) {
+        return [['raw-cjs-transformer', {}]];
+      }
       const transfomers: Array<[string, any]> = [
         ['babel-transformer', REACT_REFRESH_BABEL_CONFIG],
         ['react-refresh-transformer', {}],

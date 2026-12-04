@@ -92,6 +92,12 @@ describe('scanCjsModule', () => {
       .toEqual({ requires: ['dep'], isEsm: false });
   });
 
+  it('honors /* @sandpack-raw-cjs */ on app JS files only when valid CJS', () => {
+    expect(isPassthroughCjs('/app/__cws_devtools.js', '/* @sandpack-raw-cjs */\nvar x = require("react");')).toBe(true);
+    expect(isPassthroughCjs('/app/__cws_devtools.js', '/* @sandpack-raw-cjs */\nimport x from "react";')).toBe(false);
+    expect(isPassthroughCjs('/app/__cws_devtools.js', 'var x = require("react");')).toBe(false);
+  });
+
   it('leaves a require declared where the function scope does not decide to the compiler', () => {
     // At the top level it is the file's own require that is redeclared.
     expect(scanCjsModule('var require = window.amd; module.exports = require("x");').isEsm).toBe(true);
