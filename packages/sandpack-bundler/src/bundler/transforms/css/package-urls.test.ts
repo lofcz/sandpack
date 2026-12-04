@@ -138,3 +138,15 @@ it('leaves stylesheets without relative references untouched', () => {
     expect(rebasePackageCssUrls(source, base)).toBe(source);
   }
 });
+
+it('does not load the CSS WASM engine for app stylesheets with unresolved relative url() and no @import', async () => {
+  const source = `@font-face {
+  font-family: 'CustomFont';
+  src: url("./fonts/missing.woff2") format("woff2");
+}
+.hero { color: red; }`;
+  const engine: string[] = [];
+  const code = await compile(context('/app/src/tokens.css', source), engine);
+  expect(engine).toEqual([]);
+  expect(code).toBe(source);
+});

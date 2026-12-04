@@ -59,6 +59,16 @@ export interface SpotVerifyResult {
 }
 
 /**
+ * Re-transpiles one app source module for §5.7 spot-verification. Returning
+ * `null` indicates no runtime retranspiler is initialized yet (e.g. a Node
+ * test without a preset), allowing a Node-only fallback to `@lofcz/transpiler`.
+ */
+export type ArtifactRetranspiler = (
+  appModulePath: string,
+  source: string,
+) => Promise<{ code: string } | { error: string } | null>;
+
+/**
  * Runtime consumption of pre-transpiled artifacts (PRETRANSPILED_ARTIFACTS_SPEC
  * §5.1 seeding, §5.3 consult / write-through / reset-delete). Owns the
  * `/transpiled` tmpfs and the per-module dependency records that a seeded
@@ -94,6 +104,7 @@ export class ArtifactStore {
   constructor(
     private readonly fs: ArtifactFs,
     private readonly embedded: EmbeddedToolchainIdentity,
+    private readonly retranspile?: ArtifactRetranspiler,
   ) {}
 
   /**
@@ -280,8 +291,19 @@ export class ArtifactStore {
         // artifact-served; nothing to verify.
         continue;
       }
-      const { transformFile } = await import('@lofcz/transpiler');
-      const result = await transformFile({ path: appModulePath, code: source });
+      let result: { code: string } | { error: string } | null = null;
+      if (this.retranspile) {
+        result = await this.retranspile(appModulePath, source);
+      }
+      if (result === null) {
+        if (typeof process === 'undefined' || !process.versions?.node) {
+          this.discardAll();
+          return { tampered: true, path: appModulePath, sampled: sample.length };
+        }
+        const { transformFile } = await import('@lofcz/transpiler');
+        const transformed = await transformFile({ path: appModulePath, code: source });
+        result = 'error' in transformed ? { error: transformed.error.message } : { code: transformed.code };
+      }
       if ('error' in result || result.code !== consumedArtifact) {
         this.discardAll();
         return { tampered: true, path: appModulePath, sampled: sample.length };

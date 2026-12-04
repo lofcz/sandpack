@@ -105,9 +105,12 @@ export class SandpackRuntime extends SandpackClient {
   private connectedBabelWorker: Worker | null = null;
   /** Boot-time text snapshot + `/app` path list shared by worker prewarm and `register-frame`. */
   private bootSnapshotPromise: Promise<{
+    gen: number;
     fileNames: string[];
     fsSnapshot: FsSnapshot;
   }> | null = null;
+  /** Monotonic counter incremented on every filesystem mutation to detect stale in-flight snapshots. */
+  private fsMutationGen = 0;
   /** Deadline for the page of the latest navigation to boot. */
   private bootDeadline: ReturnType<typeof setTimeout> | null = null;
   /**
@@ -132,6 +135,7 @@ export class SandpackRuntime extends SandpackClient {
     this.errors = [];
     this.status = "initializing";
     this.fs = sandboxSetup.fs;
+    this.subscribeToFsChanges();
 
     if (typeof selector === "string") {
       this.selector = selector;
@@ -602,7 +606,7 @@ export class SandpackRuntime extends SandpackClient {
     // Download and initialize the compiler alongside the iframe bootstrap.
     // Only an authorized register-frame handshake receives its MessagePort;
     // warming the parent-owned worker grants the document no capabilities.
-    this.bootSnapshotPromise = null;
+    this.invalidateBootSnapshot();
     if (this.options.babelWorkerURL) {
       try {
         this.babelWorker = this.spawnBabelWorker(this.options.babelWorkerURL);
@@ -709,6 +713,18 @@ export class SandpackRuntime extends SandpackClient {
     }
   }
 
+  private invalidateBootSnapshot(): void {
+    this.fsMutationGen++;
+    this.bootSnapshotPromise = null;
+  }
+
+  private subscribeToFsChanges(): void {
+    this.unsubscribeFsWatcher?.();
+    this.unsubscribeFsWatcher = this.fs.onChange?.(() => {
+      this.invalidateBootSnapshot();
+    });
+  }
+
   /**
    * Updates the local sandbox state. The bundler watches the shared filesystem
    * itself, so there is nothing to push to the iframe here — a file mutation
@@ -717,10 +733,16 @@ export class SandpackRuntime extends SandpackClient {
    * `useClient`'s `watchFileChanges` effect), which re-runs `computeInitConfig`.
    */
   updateSandbox(sandboxSetup = this.sandboxSetup): void {
+    const prevFs = this.sandboxSetup.fs;
     this.sandboxSetup = {
       ...this.sandboxSetup,
       ...sandboxSetup,
     };
+    this.fs = this.sandboxSetup.fs;
+    if (this.fs !== prevFs) {
+      this.subscribeToFsChanges();
+    }
+    this.invalidateBootSnapshot();
   }
 
   /**
@@ -728,40 +750,67 @@ export class SandpackRuntime extends SandpackClient {
    * `register-frame` handshake (see the `initialized` handler) instead of a
    * `compile` message, since the bundler now self-watches the filesystem.
    */
-  private collectBootSnapshot(): Promise<{
+  private async collectBootSnapshot(): Promise<{
     fileNames: string[];
     fsSnapshot: FsSnapshot;
   }> {
-    if (!this.bootSnapshotPromise) {
-      const fs = this.sandboxSetup.fs;
-      const MAX_SNAPSHOT_BYTES = 512 * 1024;
-      const TEXT_EXT_RE = /\.(?:[cm]?[jt]sx?|css|json|html?|mdx?|svg)$/i;
-      this.bootSnapshotPromise = (async () => {
-        const fileNames = await fs.list();
-        const fsSnapshot: FsSnapshot = [];
-        await Promise.all(
-          fileNames.map(async (rawPath) => {
-            const norm = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
-            if (norm.startsWith("/node_modules/") || !TEXT_EXT_RE.test(norm)) {
-              return;
-            }
-            try {
-              const content = await fs.readFile(rawPath);
-              if (
-                typeof content === "string" &&
-                content.length <= MAX_SNAPSHOT_BYTES
-              ) {
-                fsSnapshot.push({ path: `/app${norm}`, content });
+    const MAX_SNAPSHOT_BYTES = 512 * 1024;
+    const MAX_TOTAL_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+    const TEXT_EXT_RE = /\.(?:[cm]?[jt]sx?|css|json|html?|mdx?|svg)$/i;
+
+    for (;;) {
+      if (!this.bootSnapshotPromise) {
+        const fs = this.sandboxSetup.fs;
+        const gen = this.fsMutationGen;
+        const promise = (async () => {
+          const fileNames = await fs.list();
+          const entries = await Promise.all(
+            fileNames.map(async (rawPath) => {
+              const norm = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+              if (norm.startsWith("/node_modules/") || !TEXT_EXT_RE.test(norm)) {
+                return null;
               }
-            } catch {
-              // Binary or unreadable entry — leave to lazy Port read.
+              try {
+                const content = await fs.readFile(rawPath);
+                if (
+                  typeof content === "string" &&
+                  content.length <= MAX_SNAPSHOT_BYTES
+                ) {
+                  return { path: `/app${norm}`, content };
+                }
+              } catch {
+                // Binary or unreadable entry — leave to lazy Port read.
+              }
+              return null;
+            }),
+          );
+          const fsSnapshot: FsSnapshot = [];
+          let totalBytes = 0;
+          for (const entry of entries) {
+            if (!entry) continue;
+            if (totalBytes + entry.content.length > MAX_TOTAL_SNAPSHOT_BYTES) {
+              continue;
             }
-          }),
-        );
-        return { fileNames, fsSnapshot };
-      })();
+            totalBytes += entry.content.length;
+            fsSnapshot.push(entry);
+          }
+          return { gen, fileNames, fsSnapshot };
+        })();
+        this.bootSnapshotPromise = promise;
+        promise.catch(() => {
+          if (this.bootSnapshotPromise === promise) {
+            this.bootSnapshotPromise = null;
+          }
+        });
+      }
+
+      const result = await this.bootSnapshotPromise;
+      if (result.gen === this.fsMutationGen || this.destroyed) {
+        return { fileNames: result.fileNames, fsSnapshot: result.fsSnapshot };
+      }
+      // A filesystem mutation occurred while the snapshot was in flight;
+      // retry now that bootSnapshotPromise has been invalidated.
     }
-    return this.bootSnapshotPromise;
   }
 
   private prewarmBabelWorker(worker: Worker): void {
@@ -778,7 +827,11 @@ export class SandpackRuntime extends SandpackClient {
     const PLAIN_CONFIG = {
       presets: [["react", { runtime: "automatic" }]],
     };
-    void this.collectBootSnapshot()
+    const snapshotPromise =
+      this.options.fsSnapshot !== undefined
+        ? Promise.resolve({ fsSnapshot: this.options.fsSnapshot })
+        : this.collectBootSnapshot();
+    void snapshotPromise
       .then(({ fsSnapshot }) => {
         if (this.destroyed || this.babelWorker !== worker) return;
         const files: Array<{ code: string; filepath: string; config: unknown }> = [];
@@ -871,17 +924,24 @@ export class SandpackRuntime extends SandpackClient {
     }
 
     // getTemplate only reads Object.keys(modules) to match on file paths, so
-    // a file-name -> true map is all it needs. Reuse the boot snapshot so we
-    // hydrate CachedFS with both file contents and the complete `/app` path list.
-    const { fileNames, fsSnapshot: autoSnapshot } =
-      await this.collectBootSnapshot();
+    // a file-name -> true map is all it needs. When caller supplies an explicit
+    // `options.fsSnapshot`, skip reading every file's contents just to discard it.
+    let fileNames: string[];
+    let autoSnapshot: FsSnapshot | undefined;
+    if (this.options.fsSnapshot !== undefined) {
+      fileNames = await fs.list();
+    } else {
+      const collected = await this.collectBootSnapshot();
+      fileNames = collected.fileNames;
+      if (collected.fsSnapshot.length > 0) {
+        autoSnapshot = collected.fsSnapshot;
+      }
+    }
     const fileNameMap = Object.fromEntries(
       fileNames.map((p) => [p, true] as const),
     );
-    const appPaths = fileNames.map((p) =>
-      p.startsWith("/app/")
-        ? p
-        : `/app${p.startsWith("/") ? p : `/${p}`}`,
+    const appPaths = fileNames.map(
+      (p) => `/app${p.startsWith("/") ? p : `/${p}`}`,
     );
 
     return {
@@ -907,8 +967,7 @@ export class SandpackRuntime extends SandpackClient {
       // R3-49b batch-hydration snapshot, forwarded verbatim into register-frame so
       // the bundler hydrates its read caches before the first compile. Defaults to
       // the host's auto-collected text snapshot when caller omits an explicit one.
-      fsSnapshot:
-        this.options.fsSnapshot ?? (autoSnapshot.length > 0 ? autoSnapshot : undefined),
+      fsSnapshot: this.options.fsSnapshot ?? autoSnapshot,
       // Complete `/app` path listing for local negative `isFileAsync` lookups.
       appPaths: appPaths.length > 0 ? appPaths : undefined,
       // The chrome region this frame occupies (R3-114), forwarded verbatim into
@@ -935,6 +994,7 @@ export class SandpackRuntime extends SandpackClient {
     if (!paths.length) {
       return;
     }
+    this.invalidateBootSnapshot();
     this.dispatch({ type: "fs-change", paths });
   }
 

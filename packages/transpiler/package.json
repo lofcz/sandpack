@@ -38,6 +38,7 @@
   "sideEffects": false,
   "scripts": {
     "gen:version": "node scripts/gen-version.mjs",
+    "build:wasm": "wasm-pack build ../../crates/oxc-transpiler-wasm --target web --release --out-dir ../../packages/transpiler/wasm --out-name oxc_transpiler && node scripts/sync-worker-wasm.mjs",
     "prebuild": "node scripts/gen-version.mjs && node scripts/sync-worker-wasm.mjs",
     "build": "rslib build",
     "dev": "rslib build --watch",

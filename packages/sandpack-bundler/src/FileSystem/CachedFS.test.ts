@@ -294,4 +294,52 @@ describe('CachedFS — batch hydration (R3-49b)', () => {
     expect(await fs.isFileAsync('/app/src/NewFile.ts')).toBe(true);
     expect(stat).toHaveBeenCalledTimes(1);
   });
+
+  it('serves both positive and negative /app isFileAsync lookups locally even after resetCache', async () => {
+    const stat = rs.fn(async () => ({ isFile: () => true }));
+    const { context } = makeContext({ stat });
+    const fs = new CachedFS(context);
+
+    fs.hydrateAppPaths(['/app/src/App.tsx']);
+    fs.resetCache();
+
+    expect(await fs.isFileAsync('/app/src/App.tsx')).toBe(true);
+    expect(await fs.isFileAsync('/app/src/Missing.tsx')).toBe(false);
+    expect(stat).not.toHaveBeenCalled();
+  });
+
+  it('clears knownAppPaths when startWatcher observes a change under /app', async () => {
+    const watch = controllableWatch();
+    const stat = rs.fn(async () => ({ isFile: () => true }));
+    const { context } = makeContext({ stat, watch: () => watch.iterable });
+    const fs = new CachedFS(context);
+
+    fs.hydrateAppPaths(['/app/src/App.tsx']);
+    expect(await fs.isFileAsync('/app/src/Added.tsx')).toBe(false);
+    expect(stat).not.toHaveBeenCalled();
+
+    watch.push({ filename: 'app/src/Added.tsx', eventType: 'rename' });
+    await flush();
+
+    expect(await fs.isFileAsync('/app/src/Added.tsx')).toBe(true);
+    expect(stat).toHaveBeenCalledTimes(1);
+  });
+
+  it('resetAppCache preserves /node_modules/ isFileCache entries while clearing app entries', async () => {
+    const stat = rs.fn(async () => ({ isFile: () => true }));
+    const { context } = makeContext({ stat });
+    const fs = new CachedFS(context);
+
+    expect(await fs.isFileAsync('/node_modules/react/index.js')).toBe(true);
+    expect(await fs.isFileAsync('/app/src/App.tsx')).toBe(true);
+    expect(stat).toHaveBeenCalledTimes(2);
+
+    fs.resetAppCache();
+
+    // /node_modules entry is preserved (no new stat); /app entry was cleared (re-statted).
+    expect(await fs.isFileAsync('/node_modules/react/index.js')).toBe(true);
+    expect(stat).toHaveBeenCalledTimes(2);
+    expect(await fs.isFileAsync('/app/src/App.tsx')).toBe(true);
+    expect(stat).toHaveBeenCalledTimes(3);
+  });
 });

@@ -13,11 +13,10 @@ export interface BabelTransformResult {
   dependencies: Set<string>;
 }
 
-interface OxcResponse {
-  code: string;
-  dependencies: string[];
-  errors: string[];
-}
+const FLAG_REACT_REFRESH = 1 << 0;
+const FLAG_CLASSIC_JSX = 1 << 1;
+const FLAG_INLINE_SOURCEMAP = 1 << 2;
+const FLAG_COMPACT = 1 << 3;
 
 function entryName(entry: unknown): string | null {
   if (typeof entry === 'string') return entry;
@@ -64,21 +63,19 @@ export async function transformBabel({
   filepath,
   config,
 }: ITransformData): Promise<BabelTransformResult> {
-  const optionsJson = JSON.stringify({
-    reactRefresh: hasReactRefresh(config),
-    jsxRuntime: resolveJsxRuntime(config),
-    inlineSourcemap: config?.sourceMaps !== false,
-    compact: /node_modules/.test(filepath),
-  });
+  let flags = 0;
+  if (hasReactRefresh(config)) flags |= FLAG_REACT_REFRESH;
+  if (resolveJsxRuntime(config) === 'classic') flags |= FLAG_CLASSIC_JSX;
+  if (config?.sourceMaps !== false) flags |= FLAG_INLINE_SOURCEMAP;
+  if (/node_modules/.test(filepath)) flags |= FLAG_COMPACT;
 
-  const raw = await runOxcTransform(filepath, code, optionsJson);
-  const parsed = JSON.parse(raw) as OxcResponse;
-  if (parsed.errors && parsed.errors.length > 0) {
-    throw new Error(parsed.errors[0]);
+  const result = await runOxcTransform(filepath, code, flags);
+  if (result.errors.length > 0) {
+    throw new Error(result.errors[0]);
   }
 
   return {
-    code: parsed.code || 'module.exports = {};',
-    dependencies: new Set(parsed.dependencies ?? []),
+    code: result.code || 'module.exports = {};',
+    dependencies: new Set(result.dependencies),
   };
 }

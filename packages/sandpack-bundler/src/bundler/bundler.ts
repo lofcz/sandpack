@@ -9,7 +9,16 @@ import { EditorContextService } from '../editor/EditorContextService';
 import { CatalogService } from '../catalog/CatalogService';
 import { MountService } from '../mounts/MountService';
 import { APP_ROOT, MANIFEST_SIDECAR_PATH, underAppRoot, stripAppRoot } from '../fsLayout';
-import { computeRequestDepMap, importedPackages, isTransformable, packageEntry, packageName, rootRuntimeDependencies } from '@lofcz/transpiler/runtime';
+import {
+  computeRequestDepMap,
+  getWrapperCode,
+  importedPackages,
+  isTransformable,
+  packageEntry,
+  packageName,
+  rootRuntimeDependencies,
+  selectReactChain,
+} from '@lofcz/transpiler/runtime';
 import { cssModuleSpecifiers } from '@lofcz/transpiler/css';
 import { ModuleNotFoundError } from '../errors/ModuleNotFound';
 import { FetchError } from '../errors/FetchError';
@@ -20,7 +29,7 @@ import { ResolverCache, resolveAsync } from '../resolver/resolver';
 import { resolveSelfHostVersion, fetchVendoredModule, SelfHostResolutionError } from './registryResolvedModules';
 import { verifyVendoredFiles, decideIntegrity, type SdkIntegrity, type FileHashes } from './sdkIntegrity';
 import { MountLifecycle, type MountContext } from './mountLifecycle';
-import { IPackageJSON, ISandboxFile } from '../types';
+import { IPackageJSON } from '../types';
 import { DelayedEmitter, Emitter } from '../utils/emitter';
 import { replaceHTML } from '../utils/html';
 import * as logger from '../utils/logger';
@@ -41,8 +50,9 @@ import { getPreset } from './presets/registry';
 import { emitPerfMarker } from './perfMarkers';
 import { retryFetch, registerImmutableUrlPrefix } from '../utils/fetch'
 import { basename, dirname } from '../utils/path'
-import { FrontmatterParseResult, parseFrontmatter } from './frontmatter';
+import type { FrontmatterParseResult } from './frontmatter';
 import { installProjectFileUrls, ProjectFileUrls } from './projectFiles';
+import { assetMime } from './transforms/asset';
 import { bindContext, CopyOnWrite, InMemory, mount, resolveMountConfig, fs as zenfs } from '@zenfs/core';
 
 export type TransformationQueue = NamedPromiseQueue<Module>;
@@ -106,20 +116,6 @@ interface IBundlerOpts {
   formFactor: FormFactorService;
   mounts: MountService;
 }
-
-const extractMetadata = (file: ISandboxFile):(FrontmatterParseResult|null) => {
-    if (file.path.endsWith('.mdx')) {
-      try {
-        const parseResult = parseFrontmatter(file.code);
-        if (Object.keys(parseResult.data).length > 0) {
-          return parseResult;
-        }
-      } catch (e) {
-        console.warn(`Error parsing metadata for ${file.path}`, e);
-      }
-    }
-    return null;
-  }
 
 const DEFAULT_EXTENSIONS = ['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mdx'];
 const SCRIPT_RE = /\.[cm]?[jt]sx?$/;
@@ -280,7 +276,11 @@ export class Bundler {
     // first compile; dynamic mounts (`/firestore`) appear as siblings. Repo-relative
     // reads below are anchored to `APP_ROOT` explicitly.
     this.fs = new CachedFS(bindContext({ root: '/', pwd: '/' }));
-    this.artifactStore = new ArtifactStore(this.fs, getEmbeddedToolchain());
+    this.artifactStore = new ArtifactStore(
+      this.fs,
+      getEmbeddedToolchain(),
+      (appModulePath, source) => this.retranspileForSpotVerify(appModulePath, source),
+    );
     this.messageBus = options.messageBus;
     this.auth = options.auth;
     this.theme = options.theme;
@@ -979,7 +979,9 @@ export class Bundler {
       module = new Module(path, content, false, this);
       this.modules.set(path, module);
     }
-    this.refreshMetadata(path, module.source);
+    if (path.endsWith('.mdx')) {
+      await this.refreshMetadata(path, module.source);
+    }
     const progressItem = path.startsWith(APP_ROOT + '/') ? stripAppRoot(path) : undefined;
     if (progressItem) this.reportProgress({ phase: 'compiling', item: progressItem, completed: this.compiledFiles });
     this.transformedBefore.add(module);
@@ -1203,6 +1205,57 @@ export class Bundler {
   }
 
   /**
+   * Re-transpile one consumed app module for §5.7 spot-verification using the
+   * bundler's already-initialized Babel/Oxc worker chain (avoiding a browser
+   * dynamic import of `@lofcz/transpiler` which pulls in Node-only `oxc-runtime`).
+   * Returns `null` if the preset hasn't been initialized yet (e.g. Node unit tests).
+   */
+  private async retranspileForSpotVerify(
+    appModulePath: string,
+    source: string,
+  ): Promise<{ code: string } | { error: string } | null> {
+    const babelTransformer = this.preset?.getTransformer('babel-transformer');
+    if (!babelTransformer) {
+      return null;
+    }
+
+    const chain = selectReactChain(appModulePath);
+    if (!chain) {
+      return { error: `No transformer for ${appModulePath}` };
+    }
+
+    let code = source;
+    if (chain.variant === 'react-refresh' && chain.mdx) {
+      const mdxTransformer = this.preset?.getTransformer('mdx-transformer');
+      if (!mdxTransformer) {
+        return { error: `MDX transformer not found for ${appModulePath}` };
+      }
+      const mdxResult = await mdxTransformer.transform(
+        { module: new Module(appModulePath, source, false, this), code },
+        {},
+      );
+      if (mdxResult instanceof BundlerError) {
+        return { error: mdxResult.message };
+      }
+      code = mdxResult.code;
+    }
+
+    const babelResult = await babelTransformer.transform(
+      { module: new Module(appModulePath, code, false, this), code },
+      chain.babelConfig,
+    );
+    if (babelResult instanceof BundlerError) {
+      return { error: babelResult.message };
+    }
+
+    let outCode = babelResult.code;
+    if (chain.variant === 'react-refresh') {
+      outCode = getWrapperCode(outCode);
+    }
+    return { code: outCode };
+  }
+
+  /**
    * Run §5.7 spot-verification: re-transpile a random sample of consumed artifacts
    * and byte-compare. On a mismatch, the store discards the whole section (live
    * transpile from here) and we report the verdict to the parent, which persists
@@ -1297,9 +1350,10 @@ export class Bundler {
     // (e.g. `/firestore`) and virtual node_modules aren't sources of app MDX.
     const mdxFiles = (await zenFsLayer.boundContext.fs.promises.readdir(APP_ROOT, {recursive: true})).map(
       i => underAppRoot('/' + i)).filter(p => p.endsWith('.mdx'));
+    if (mdxFiles.length === 0) return;
     await Promise.all(mdxFiles.map(async (filepath) => {
       const source = await zenFsLayer.readFileAsync(filepath);
-      this.refreshMetadata(filepath, source);
+      await this.refreshMetadata(filepath, source);
     }));
   }
 
@@ -1309,8 +1363,20 @@ export class Bundler {
    * compilation. Fires `onMetadataChange` if the parsed metadata differs from
    * the last value observed for the same path.
    */
-  private refreshMetadata(path: string, source: string): void {
-    const parsed = extractMetadata({ path, code: source });
+  private async refreshMetadata(path: string, source: string): Promise<void> {
+    if (!path.endsWith('.mdx')) {
+      return;
+    }
+    let parsed: FrontmatterParseResult | null = null;
+    try {
+      const { parseFrontmatter } = await import('./frontmatter');
+      const parseResult = parseFrontmatter(source);
+      if (Object.keys(parseResult.data).length > 0) {
+        parsed = parseResult;
+      }
+    } catch (e) {
+      console.warn(`Error parsing metadata for ${path}`, e);
+    }
     const next = parsed ? parsed.data : undefined;
     // Metadata is keyed by the repo-relative path apps and the URL space use
     // (the bundler fs is rooted at `/`, so module paths are `/app/...`).
@@ -1428,12 +1494,17 @@ export class Bundler {
     this.cdnLayoutEligibility = new Map();
     this.cdnFastHits = 0;
     this.cdnFallThroughs = 0;
-    this.fs.resetCache();
     this.loadAttempts = new Map();
 
     let changedFiles: string[] = [];
     if (!cold) {
       changedFiles = this.collectChangedFiles();
+    }
+    const pkgJsonChanged = changedFiles.find((f) => f === underAppRoot('/package.json'));
+    if (cold || pkgJsonChanged) {
+      this.fs.resetCache();
+    } else {
+      this.fs.resetAppCache();
     }
     // Nothing has run yet on a first-load retry: there is no update to skip and no HMR to miss.
     if (!cold && !this.isFirstLoad) {
@@ -1503,7 +1574,6 @@ export class Bundler {
       if (this.reloadRequested) return null;
     }
 
-    const pkgJsonChanged = changedFiles.find((f) => f === underAppRoot('/package.json'));
     if (cold || pkgJsonChanged) {
       logger.debug('Loading node modules');
       await this.processPackageJSON();
@@ -1618,12 +1688,15 @@ export class Bundler {
     }
 
     // The app may name its own pictures at runtime; they load from the bytes the file system holds.
-    try {
-      await this.projectFileUrls.refresh(this.fs);
-      installProjectFileUrls(this.projectFileUrls);
-    } catch (err) {
-      logger.error('Failed mapping project files');
-      logger.error(err);
+    // On incremental builds with no changed asset files, skip the recursive /app readdir over ZenFS IPC.
+    if (cold || this.isFirstLoad || changedFiles.some((p) => Boolean(assetMime(p)))) {
+      try {
+        await this.projectFileUrls.refresh(this.fs);
+        installProjectFileUrls(this.projectFileUrls);
+      } catch (err) {
+        logger.error('Failed mapping project files');
+        logger.error(err);
+      }
     }
 
     this.messageBus.sendMessage('state', { state: { transpiledModules: this.transpiledModulesState(entryModule) } });

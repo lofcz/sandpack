@@ -11,7 +11,7 @@
 // same `compileMdx`/`transformBabel` as the CLI (same package version,
 // byte-identical behaviour to the CLI artifacts + the iframe runtime).
 export { transformBabel } from './transform';
-export { cachedTransform, transformKey } from './transform-cache';
+export { cachedTransform, openStore, transformKey } from './transform-cache';
 export type { TransformStore } from './transform-cache';
 export type { ITransformData, BabelTransformResult } from './transform';
 export { compileMdx, MdxCompileError } from '../mdx/compile';

@@ -138,3 +138,34 @@ test('cssModuleSpecifiers: package imports plus the Tailwind compiler, never com
   ]);
   assert.deepEqual(cssModuleSpecifiers('a { color: red; }'), []);
 });
+
+test('requiresBundling is true only for non-browser @import at-rules, never plain url() references', () => {
+  for (const css of [
+    '@import "./a.css";',
+    '@import "@fontsource/inter/400.css";',
+    String.raw`@\69mport "./a.css";`,
+    '@import "./a.css" {}',
+  ]) {
+    const analysis = analyzeCss(css);
+    assert.equal(analysis.requiresBundling, true, css);
+    assert.equal(analysis.requiresResolution, true, css);
+  }
+  for (const css of [
+    'a{background:url(x.png)}',
+    ':root{--image:url(./hero.webp)}',
+    String.raw`a{background:u\72l("x.png")}`,
+  ]) {
+    const analysis = analyzeCss(css);
+    assert.equal(analysis.requiresResolution, true, css);
+    assert.equal(analysis.requiresBundling, false, css);
+  }
+  for (const css of [
+    '@import "https://fonts.googleapis.com/css2?family=Inter";',
+    '@import "tailwindcss";',
+    '/* @import "./a.css"; */',
+    'a{content:"@import ./a.css;"}',
+  ]) {
+    const analysis = analyzeCss(css);
+    assert.equal(analysis.requiresBundling, false, css);
+  }
+});

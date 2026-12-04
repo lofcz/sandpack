@@ -1,11 +1,16 @@
 // Node / CLI runtime loader for the single-threaded Oxc WASM transpiler.
 // Loads `wasm/oxc_transpiler_bg.wasm` from the package once so the CLI and Node
 // tests run the exact same compiler bytes as the browser worker.
-import { initSync, transform_source } from '../../wasm/oxc_transpiler.js';
+import { __wbg_reset, initSync, transform_source } from '../../wasm/oxc_transpiler.js';
 
-declare const __dirname: string | undefined;
+export interface OxcTransformResult {
+  code: string;
+  dependencies: string[];
+  errors: string[];
+}
 
 let initPromise: Promise<void> | null = null;
+let compiledModule: WebAssembly.Module | null = null;
 
 // Dynamic specifier helper so bundlers targeting non-Node runtimes do not try
 // to statically resolve `node:*` built-ins and `tsconfig.json` stays free of `@types/node`.
@@ -27,8 +32,10 @@ async function loadNodeWasm(): Promise<void> {
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
-      const bytes: Uint8Array = fs.readFileSync(candidate);
-      initSync({ module: bytes });
+      const bytes: Uint8Array<ArrayBuffer> = fs.readFileSync(candidate);
+      const module = new WebAssembly.Module(bytes);
+      compiledModule = module;
+      initSync({ module });
       return;
     }
   }
@@ -45,11 +52,38 @@ export function ensureOxc(): Promise<void> {
   return initPromise;
 }
 
+function recoverWasmInstance(): void {
+  __wbg_reset();
+  if (compiledModule) {
+    initSync({ module: compiledModule });
+  } else {
+    initPromise = null;
+  }
+}
+
 export async function runOxcTransform(
   filename: string,
   code: string,
-  optionsJson: string,
-): Promise<string> {
+  flags: number,
+): Promise<OxcTransformResult> {
   await ensureOxc();
-  return transform_source(filename, code, optionsJson);
+  try {
+    const out = transform_source(filename, code, flags);
+    try {
+      return {
+        code: out.take_code(),
+        dependencies: out.take_dependencies(),
+        errors: out.take_errors(),
+      };
+    } finally {
+      out.free();
+    }
+  } catch (err) {
+    // Any exception thrown out of `transform_source` (e.g. WebAssembly.RuntimeError
+    // or RangeError stack overflow) means the WASM instance trapped or aborted.
+    // Re-instantiate synchronously from the cached WebAssembly.Module (~0.2 ms)
+    // so subsequent transforms stay healthy.
+    recoverWasmInstance();
+    throw err;
+  }
 }

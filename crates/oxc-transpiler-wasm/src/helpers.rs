@@ -6,9 +6,9 @@
 
 use std::collections::BTreeSet;
 
-pub fn emit_inline_helpers(used_helper_names: &BTreeSet<String>) -> String {
+pub fn emit_inline_helpers(used_helper_names: &BTreeSet<String>) -> Result<String, String> {
     if used_helper_names.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
 
     let mut needed: BTreeSet<&str> = BTreeSet::new();
@@ -18,16 +18,17 @@ pub fn emit_inline_helpers(used_helper_names: &BTreeSet<String>) -> String {
 
     let mut out = String::from("var babelHelpers = {\n");
     for name in needed {
-        if let Some(body) = helper_body(name) {
-            out.push_str("  ");
-            out.push_str(name);
-            out.push_str(": ");
-            out.push_str(body);
-            out.push_str(",\n");
-        }
+        let Some(body) = helper_body(name) else {
+            return Err(format!("Unsupported runtime helper: babelHelpers.{name}"));
+        };
+        out.push_str("  ");
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(body);
+        out.push_str(",\n");
     }
     out.push_str("};\n");
-    out
+    Ok(out)
 }
 
 fn add_with_deps<'a>(name: &'a str, out: &mut BTreeSet<&'a str>) {

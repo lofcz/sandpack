@@ -1,158 +1,146 @@
-//! Spec-compliant ESM -> CommonJS AST lowering + scoped dependency collection.
+//! Zero-parser, AstBuilder-based ESM -> CommonJS lowering + `import.meta` rewrite + scoped dep collection.
 //!
-//! Runs after `oxc_transformer` and `ReplaceGlobalDefines` over a freshly-built
-//! `Scoping`, so all `SymbolId` / `ReferenceId` links reflect the exact post-transform
+//! Runs after `oxc_transformer` reusing `tr.scoping` directly (single `SemanticBuilder`
+//! pass total), so all `SymbolId` / `ReferenceId` links reflect the exact post-transform
 //! AST (including `react/jsx-runtime` imports injected by the JSX transform).
-//!
-//! Key contracts preserved for `sandpack-bundler` + React Fast Refresh:
-//! - Local exports (`export const/let/var/function/class`, `export default`, local
-//!   `export { a }`) emit plain value properties on `exports` (NOT getters), because
-//!   `react-refresh/wrap.ts`'s `isReactRefreshBoundary` treats getter descriptors as
-//!   unsafe to invoke and rejects HMR boundaries.
-//! - Hoisted `export function` / `export default function Foo()` assignments are placed
-//!   at the top of the module for circular-import compatibility.
-//! - Reassignments / updates (`=`, `+=`, `++`, `--`, destructuring) to exported local
-//!   bindings mirror the new value onto `exports.<name>` for live bindings.
-//! - Imported bindings (`import def`, `import { a as b }`) rewrite all scoped references
-//!   to `_mod.prop` (with `(0, _mod.prop)(...)` on direct calls / tagged templates and
-//!   `{ a: _mod.a }` on shorthand properties) for live bindings and circular imports.
-//! - Re-exports from other modules (`export { a } from './m'`, `export * from './m'`,
-//!   and `export { imported }`) emit enumerable live getters on `exports`.
-//! - Dynamic `import(expr)` lowers to `Promise.resolve().then(() => _interopRequireWildcard(require(expr)))`.
-//! - Dependency collection records every statically-evaluable string specifier from
-//!   ESM imports/re-exports, dynamic `import()`, and unbound `require()` calls (skipping
-//!   shadowed `require` and non-literal/computed specifiers).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
-use oxc_allocator::{Allocator, Vec as ArenaVec};
-use oxc_ast::ast::*;
+use oxc_allocator::{Allocator, ArenaVec};
+use oxc_ast::{ast::*, builder::AstBuilder};
 use oxc_ast_visit::{walk_mut, VisitMut};
-use oxc_parser::Parser;
 use oxc_semantic::Scoping;
-use oxc_span::{SourceType, Span};
+use oxc_span::{Span, SPAN};
+use oxc_str::{Ident, JSStr, Str};
 use oxc_syntax::symbol::SymbolId;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Clone)]
-struct ImportRef {
-    var_name: String,
-    prop_name: String,
+struct ImportRef<'a> {
+    var_name: Ident<'a>,
+    prop_name: JSStr<'a>,
+    prop_is_ident: bool,
+}
+
+pub struct CjsResult {
+    pub dependencies: Vec<String>,
+    pub needs_interop_default: bool,
+    pub needs_interop_wildcard: bool,
+    pub errors: Vec<String>,
 }
 
 pub fn lower_esm_and_collect_deps<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     scoping: &Scoping,
-    extra_preamble_code: &str,
-) -> Vec<String> {
+) -> CjsResult {
+    let ast = AstBuilder::new(allocator);
     let mut deps: BTreeSet<String> = BTreeSet::new();
     let mut has_esm = false;
     let mut needs_interop_default = false;
     let mut needs_interop_wildcard = false;
 
-    // SymbolId -> `_modN.prop` for imported bindings (default + named)
-    let mut import_refs: HashMap<SymbolId, ImportRef> = HashMap::new();
-    // SymbolId -> local name for namespace imports (`import * as ns`)
-    let mut namespace_imports: HashMap<SymbolId, String> = HashMap::new();
-    // SymbolId -> list of exported property names for local bindings
-    let mut local_exports: HashMap<SymbolId, Vec<String>> = HashMap::new();
+    let mut import_refs: FxHashMap<SymbolId, ImportRef<'a>> = FxHashMap::default();
+    let mut namespace_imports: FxHashMap<SymbolId, Ident<'a>> = FxHashMap::default();
+    let mut local_exports: FxHashMap<SymbolId, Vec<JSStr<'a>>> = FxHashMap::default();
 
-    let mut require_lines: Vec<String> = Vec::new();
-    let mut hoisted_export_lines: Vec<String> = Vec::new();
+    let mut require_stmts: Vec<Statement<'a>> = Vec::new();
+    let mut hoisted_exports: Vec<(JSStr<'a>, Ident<'a>)> = Vec::new();
+    let mut hoisted_export_names: FxHashSet<String> = FxHashSet::default();
     let mut init_void_exports: BTreeSet<String> = BTreeSet::new();
-    let mut getter_export_lines: Vec<String> = Vec::new();
-    let mut star_export_lines: Vec<String> = Vec::new();
-    let mut trailing_export_lines: Vec<String> = Vec::new();
+    let mut getter_stmts: Vec<Statement<'a>> = Vec::new();
+    let mut star_stmts: Vec<Statement<'a>> = Vec::new();
+    let mut trailing_exports: Vec<(JSStr<'a>, Ident<'a>)> = Vec::new();
 
     let mut mod_counter = 0usize;
-    let mut next_mod_var = |_spec: &str| -> String {
-        let name = format!("_ir_m{mod_counter}");
+    let mut next_mod_var = || -> Ident<'a> {
+        let s = allocator.alloc_str(&format!("_ir_m{mod_counter}"));
         mod_counter += 1;
-        name
+        Ident::from(s)
     };
 
-    // Pass 1: inspect top-level module declarations and separate statements.
     let mut old_body = std::mem::replace(&mut program.body, ArenaVec::new_in(&allocator));
-    // Each kept item is (statement, post_export_lines_to_emit_right_after_statement)
-    let mut body_items: Vec<(Statement<'a>, Vec<String>)> = Vec::with_capacity(old_body.len());
 
-    // First pre-scan local top-level declarations so `export { x }` knows SymbolIds
-    let mut top_level_symbols: HashMap<String, (SymbolId, bool)> = HashMap::new();
-    for stmt in &old_body {
+    // Sub-pass 1A: Pre-scan ALL top-level local declarations (including named
+    // `export default function Foo()` / `export default class Foo`) AND ALL
+    // `ImportDeclaration`s (assigning `_ir_mN` in source order across imports and
+    // re-exports) BEFORE processing any `ExportNamedDeclaration`, so `export { x };`
+    // before `import { x } from './a';` resolves `x` as an import re-export!
+    let mut top_level_symbols: FxHashMap<Ident<'a>, (SymbolId, bool)> = FxHashMap::default();
+    let mut stmt_mod_vars: FxHashMap<usize, Ident<'a>> = FxHashMap::default();
+
+    for (idx, stmt) in old_body.iter().enumerate() {
         match stmt {
             Statement::FunctionDeclaration(f) => {
                 if let Some(id) = &f.id {
                     if let Some(sym) = id.symbol_id.get() {
-                        top_level_symbols.insert(id.name.to_string(), (sym, true));
+                        top_level_symbols.insert(id.name, (sym, true));
                     }
                 }
             }
             Statement::ClassDeclaration(c) => {
                 if let Some(id) = &c.id {
                     if let Some(sym) = id.symbol_id.get() {
-                        top_level_symbols.insert(id.name.to_string(), (sym, false));
+                        top_level_symbols.insert(id.name, (sym, false));
                     }
                 }
             }
             Statement::VariableDeclaration(v) => {
-                let mut names = Vec::new();
                 for d in &v.declarations {
-                    collect_binding_symbols(&d.id, &mut names);
-                }
-                for (name, sym) in names {
-                    top_level_symbols.insert(name, (sym, false));
+                    collect_binding_symbols(&d.id, &mut |name, sym| {
+                        top_level_symbols.insert(name, (sym, false));
+                    });
                 }
             }
             Statement::ExportDeclaration(ed) => match &ed.declaration {
                 Declaration::FunctionDeclaration(f) => {
                     if let Some(id) = &f.id {
                         if let Some(sym) = id.symbol_id.get() {
-                            top_level_symbols.insert(id.name.to_string(), (sym, true));
+                            top_level_symbols.insert(id.name, (sym, true));
                         }
                     }
                 }
                 Declaration::ClassDeclaration(c) => {
                     if let Some(id) = &c.id {
                         if let Some(sym) = id.symbol_id.get() {
-                            top_level_symbols.insert(id.name.to_string(), (sym, false));
+                            top_level_symbols.insert(id.name, (sym, false));
                         }
                     }
                 }
                 Declaration::VariableDeclaration(v) => {
-                    let mut names = Vec::new();
                     for d in &v.declarations {
-                        collect_binding_symbols(&d.id, &mut names);
-                    }
-                    for (name, sym) in names {
-                        top_level_symbols.insert(name, (sym, false));
+                        collect_binding_symbols(&d.id, &mut |name, sym| {
+                            top_level_symbols.insert(name, (sym, false));
+                        });
                     }
                 }
                 _ => {}
             },
-            _ => {}
-        }
-    }
-
-    for stmt in old_body.drain(..) {
-        match stmt {
-            Statement::ImportDeclaration(decl) => {
-                has_esm = true;
-                let spec = js_str_to_string(decl.source.value);
-                deps.insert(spec.clone());
-                let spec_json = serde_json::to_string(&spec).unwrap();
-
-                let specifiers = match &decl.specifiers {
-                    Some(s) if !s.is_empty() => s,
-                    _ => {
-                        require_lines.push(format!("require({spec_json});"));
-                        continue;
+            Statement::ExportDefaultDeclaration(edd) => match &edd.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        if let Some(sym) = id.symbol_id.get() {
+                            top_level_symbols.insert(id.name, (sym, true));
+                        }
                     }
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        if let Some(sym) = id.symbol_id.get() {
+                            top_level_symbols.insert(id.name, (sym, false));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Statement::ImportDeclaration(decl) => {
+                let Some(specifiers) = decl.specifiers.as_ref().filter(|s| !s.is_empty()) else {
+                    continue;
                 };
-
                 let mut has_default = false;
                 let mut has_named = false;
                 let mut has_namespace = false;
-                let mut ns_local: Option<(String, SymbolId)> = None;
+                let mut ns_local: Option<(Ident<'a>, Option<SymbolId>)> = None;
 
                 for s in specifiers {
                     match s {
@@ -160,41 +148,20 @@ pub fn lower_esm_and_collect_deps<'a>(
                         ImportDeclarationSpecifier::ImportSpecifier(_) => has_named = true,
                         ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
                             has_namespace = true;
-                            if let Some(sym) = n.local.symbol_id.get() {
-                                ns_local = Some((n.local.name.to_string(), sym));
-                            }
+                            ns_local = Some((n.local.name, n.local.symbol_id.get()));
                         }
                     }
                 }
 
-                let var_name = if has_namespace && !has_default && !has_named {
-                    let (local, sym) = ns_local.clone().unwrap();
-                    namespace_imports.insert(sym, local.clone());
-                    needs_interop_wildcard = true;
-                    require_lines.push(format!("var {local} = _interopRequireWildcard(require({spec_json}));"));
-                    continue;
-                } else {
-                    next_mod_var(&spec)
-                };
-
-                if has_namespace || (has_default && has_named) {
-                    needs_interop_wildcard = true;
-                    require_lines.push(format!("var {var_name} = _interopRequireWildcard(require({spec_json}));"));
-                } else if has_default {
-                    needs_interop_default = true;
-                    require_lines.push(format!("var {var_name} = _interopRequireDefault(require({spec_json}));"));
-                } else {
-                    // Named-only imports: plain `require(...)` (or wildcard if `default` is among named)
-                    let imports_default_as_named = specifiers.iter().any(|s| {
-                        matches!(s, ImportDeclarationSpecifier::ImportSpecifier(n) if module_export_name_str(&n.imported) == "default")
-                    });
-                    if imports_default_as_named {
-                        needs_interop_wildcard = true;
-                        require_lines.push(format!("var {var_name} = _interopRequireWildcard(require({spec_json}));"));
-                    } else {
-                        require_lines.push(format!("var {var_name} = require({spec_json});"));
+                if has_namespace && !has_default && !has_named {
+                    if let Some((local, Some(sym))) = ns_local {
+                        namespace_imports.insert(sym, local);
                     }
+                    continue;
                 }
+
+                let var_name = next_mod_var();
+                stmt_mod_vars.insert(idx, var_name);
 
                 for s in specifiers {
                     match s {
@@ -203,30 +170,127 @@ pub fn lower_esm_and_collect_deps<'a>(
                                 import_refs.insert(
                                     sym,
                                     ImportRef {
-                                        var_name: var_name.clone(),
-                                        prop_name: "default".to_string(),
+                                        var_name,
+                                        prop_name: JSStr::from("default"),
+                                        prop_is_ident: true,
                                     },
                                 );
                             }
                         }
                         ImportDeclarationSpecifier::ImportSpecifier(n) => {
                             if let Some(sym) = n.local.symbol_id.get() {
+                                let prop_name = module_export_name_js(&n.imported);
+                                let prop_is_ident =
+                                    prop_name.as_str().is_some_and(is_valid_js_ident);
                                 import_refs.insert(
                                     sym,
                                     ImportRef {
-                                        var_name: var_name.clone(),
-                                        prop_name: module_export_name_str(&n.imported),
+                                        var_name,
+                                        prop_name,
+                                        prop_is_ident,
                                     },
                                 );
                             }
                         }
                         ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
-                            let local = n.local.name.to_string();
+                            let local = n.local.name;
                             if let Some(sym) = n.local.symbol_id.get() {
-                                namespace_imports.insert(sym, local.clone());
+                                namespace_imports.insert(sym, local);
                             }
-                            require_lines.push(format!("var {local} = {var_name};"));
                         }
+                    }
+                }
+            }
+            Statement::ExportFromDeclaration(_) | Statement::ExportAllDeclaration(_) => {
+                let var_name = next_mod_var();
+                stmt_mod_vars.insert(idx, var_name);
+            }
+            _ => {}
+        }
+    }
+
+    // Sub-pass 1B: drain top-level statements in source order, emitting requires,
+    // hoisted exports, getters, and body statements.
+    // Each item is `(statement, post_exports, came_from_export_decl)`.
+    let mut body_items: Vec<(Statement<'a>, Vec<(JSStr<'a>, Ident<'a>)>, bool)> =
+        Vec::with_capacity(old_body.len());
+
+    for (idx, stmt) in old_body.drain(..).enumerate() {
+        match stmt {
+            Statement::ImportDeclaration(decl) => {
+                has_esm = true;
+                let spec_js = decl.source.value;
+                if let Some(s) = spec_js.as_str() {
+                    deps.insert(s.to_string());
+                }
+
+                let specifiers = match &decl.specifiers {
+                    Some(s) if !s.is_empty() => s,
+                    _ => {
+                        require_stmts.push(Statement::ExpressionStatement(
+                            ExpressionStatement::boxed(SPAN, make_require_call(&ast, spec_js), &ast),
+                        ));
+                        continue;
+                    }
+                };
+
+                let mut has_default = false;
+                let mut has_named = false;
+                let mut has_namespace = false;
+                let mut ns_local_name: Option<Ident<'a>> = None;
+
+                for s in specifiers {
+                    match s {
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => has_default = true,
+                        ImportDeclarationSpecifier::ImportSpecifier(_) => has_named = true,
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
+                            has_namespace = true;
+                            ns_local_name = Some(n.local.name);
+                        }
+                    }
+                }
+
+                if has_namespace && !has_default && !has_named {
+                    if let Some(local) = ns_local_name {
+                        needs_interop_wildcard = true;
+                        let init = make_helper_call(
+                            &ast,
+                            "_interopRequireWildcard",
+                            make_require_call(&ast, spec_js),
+                        );
+                        require_stmts.push(make_var_decl(&ast, local, init));
+                    }
+                    continue;
+                }
+
+                let var_name = stmt_mod_vars.get(&idx).copied().unwrap_or_else(&mut next_mod_var);
+                let req_expr = make_require_call(&ast, spec_js);
+                let init = if has_namespace || (has_default && has_named) {
+                    needs_interop_wildcard = true;
+                    make_helper_call(&ast, "_interopRequireWildcard", req_expr)
+                } else if has_default {
+                    needs_interop_default = true;
+                    make_helper_call(&ast, "_interopRequireDefault", req_expr)
+                } else {
+                    let imports_default_as_named = specifiers.iter().any(|s| {
+                        matches!(s, ImportDeclarationSpecifier::ImportSpecifier(n) if module_export_name_js(&n.imported) == "default")
+                    });
+                    if imports_default_as_named {
+                        needs_interop_wildcard = true;
+                        make_helper_call(&ast, "_interopRequireWildcard", req_expr)
+                    } else {
+                        req_expr
+                    }
+                };
+                require_stmts.push(make_var_decl(&ast, var_name, init));
+
+                for s in specifiers {
+                    if let ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) = s {
+                        require_stmts.push(make_var_decl(
+                            &ast,
+                            n.local.name,
+                            make_ident_expr(&ast, var_name, SPAN),
+                        ));
                     }
                 }
             }
@@ -237,309 +301,432 @@ pub fn lower_esm_and_collect_deps<'a>(
                 match &inner {
                     Declaration::FunctionDeclaration(f) => {
                         if let Some(id) = &f.id {
-                            let name = id.name.to_string();
+                            let name = id.name;
+                            let name_js = JSStr::from(name.as_str());
                             if let Some(sym) = id.symbol_id.get() {
-                                local_exports.entry(sym).or_default().push(name.clone());
+                                push_local_export(&mut local_exports, sym, name_js);
                             }
-                            hoisted_export_lines.push(export_assign(&name, &name));
+                            hoisted_export_names.insert(name.as_str().to_string());
+                            hoisted_exports.push((name_js, name));
                         }
                     }
                     Declaration::ClassDeclaration(c) => {
                         if let Some(id) = &c.id {
-                            let name = id.name.to_string();
+                            let name = id.name;
+                            let name_js = JSStr::from(name.as_str());
                             if let Some(sym) = id.symbol_id.get() {
-                                local_exports.entry(sym).or_default().push(name.clone());
+                                push_local_export(&mut local_exports, sym, name_js);
                             }
-                            init_void_exports.insert(name.clone());
-                            after.push(export_assign(&name, &name));
+                            init_void_exports.insert(name.as_str().to_string());
+                            after.push((name_js, name));
                         }
                     }
                     Declaration::VariableDeclaration(v) => {
-                        let mut names = Vec::new();
                         for d in &v.declarations {
-                            collect_binding_symbols(&d.id, &mut names);
-                        }
-                        for (name, sym) in names {
-                            local_exports.entry(sym).or_default().push(name.clone());
-                            init_void_exports.insert(name.clone());
-                            after.push(export_assign(&name, &name));
+                            collect_binding_symbols(&d.id, &mut |name, sym| {
+                                let name_js = JSStr::from(name.as_str());
+                                push_local_export(&mut local_exports, sym, name_js);
+                                init_void_exports.insert(name.as_str().to_string());
+                                after.push((name_js, name));
+                            });
                         }
                     }
                     _ => {}
                 }
-                body_items.push((Statement::from(inner), after));
+                body_items.push((Statement::from(inner), after, true));
             }
             Statement::ExportNamedDeclaration(decl) => {
                 has_esm = true;
                 for s in &decl.specifiers {
-                    let local_name = module_export_name_str(&s.local);
-                    let exported_name = module_export_name_str(&s.exported);
-                    // Check if local is an imported binding (re-export of import)
+                    let local_js = module_export_name_js(&s.local);
+                    let exported_js = module_export_name_js(&s.exported);
+                    let local_ident =
+                        Ident::from(allocator.alloc_str(local_js.as_str().unwrap_or("")));
                     let sym_opt = match &s.local {
-                        ModuleExportName::IdentifierReference(id) => {
-                            id.reference_id.get().and_then(|rid| scoping.get_reference(rid).symbol_id())
-                        }
+                        ModuleExportName::IdentifierReference(id) => id
+                            .reference_id
+                            .get()
+                            .and_then(|rid| scoping.get_reference(rid).symbol_id()),
                         _ => None,
                     }
-                    .or_else(|| top_level_symbols.get(&local_name).map(|(sym, _)| *sym));
+                    .or_else(|| top_level_symbols.get(&local_ident).map(|(sym, _)| *sym));
 
                     if let Some(sym) = sym_opt {
                         if let Some(imp) = import_refs.get(&sym) {
-                            getter_export_lines.push(define_getter_line(
-                                &exported_name,
-                                &member_access(&imp.var_name, &imp.prop_name),
-                            ));
+                            let val_expr = make_member_expr(&ast, imp, SPAN);
+                            getter_stmts.push(make_define_getter(&ast, exported_js, val_expr));
                             continue;
                         }
-                        if let Some(ns) = namespace_imports.get(&sym) {
-                            getter_export_lines.push(define_getter_line(&exported_name, ns));
+                        if let Some(&ns) = namespace_imports.get(&sym) {
+                            let val_expr = make_ident_expr(&ast, ns, SPAN);
+                            getter_stmts.push(make_define_getter(&ast, exported_js, val_expr));
                             continue;
                         }
-                        local_exports.entry(sym).or_default().push(exported_name.clone());
-                        if top_level_symbols.get(&local_name).is_some_and(|(_, is_fn)| *is_fn) {
-                            hoisted_export_lines.push(export_assign(&exported_name, &local_name));
+                        push_local_export(&mut local_exports, sym, exported_js);
+                        if top_level_symbols
+                            .get(&local_ident)
+                            .is_some_and(|(_, is_fn)| *is_fn)
+                        {
+                            if let Some(es) = exported_js.as_str() {
+                                hoisted_export_names.insert(es.to_string());
+                            }
+                            hoisted_exports.push((exported_js, local_ident));
                         } else {
-                            init_void_exports.insert(exported_name.clone());
-                            trailing_export_lines.push(export_assign(&exported_name, &local_name));
+                            if let Some(es) = exported_js.as_str() {
+                                init_void_exports.insert(es.to_string());
+                            }
+                            trailing_exports.push((exported_js, local_ident));
                         }
                     } else {
-                        init_void_exports.insert(exported_name.clone());
-                        trailing_export_lines.push(export_assign(&exported_name, &local_name));
+                        if let Some(es) = exported_js.as_str() {
+                            init_void_exports.insert(es.to_string());
+                        }
+                        trailing_exports.push((exported_js, local_ident));
                     }
                 }
             }
             Statement::ExportFromDeclaration(decl) => {
                 has_esm = true;
-                let spec = js_str_to_string(decl.source.value);
-                deps.insert(spec.clone());
-                let spec_json = serde_json::to_string(&spec).unwrap();
-                let var_name = next_mod_var(&spec);
+                let spec_js = decl.source.value;
+                if let Some(s) = spec_js.as_str() {
+                    deps.insert(s.to_string());
+                }
+                let var_name = stmt_mod_vars.get(&idx).copied().unwrap_or_else(&mut next_mod_var);
                 let needs_wc = decl
                     .specifiers
                     .iter()
-                    .any(|s| module_export_name_str(&s.local) == "default");
-                if needs_wc {
+                    .any(|s| module_export_name_js(&s.local) == "default");
+                let req = make_require_call(&ast, spec_js);
+                let init = if needs_wc {
                     needs_interop_wildcard = true;
-                    require_lines.push(format!("var {var_name} = _interopRequireWildcard(require({spec_json}));"));
+                    make_helper_call(&ast, "_interopRequireWildcard", req)
                 } else {
-                    require_lines.push(format!("var {var_name} = require({spec_json});"));
-                }
+                    req
+                };
+                require_stmts.push(make_var_decl(&ast, var_name, init));
                 for s in &decl.specifiers {
-                    let local_name = module_export_name_str(&s.local);
-                    let exported_name = module_export_name_str(&s.exported);
-                    getter_export_lines.push(define_getter_line(
-                        &exported_name,
-                        &member_access(&var_name, &local_name),
+                    let local_js = module_export_name_js(&s.local);
+                    let exported_js = module_export_name_js(&s.exported);
+                    let imp = ImportRef {
+                        var_name,
+                        prop_name: local_js,
+                        prop_is_ident: local_js.as_str().is_some_and(is_valid_js_ident),
+                    };
+                    getter_stmts.push(make_define_getter(
+                        &ast,
+                        exported_js,
+                        make_member_expr(&ast, &imp, SPAN),
                     ));
                 }
             }
             Statement::ExportAllDeclaration(decl) => {
                 has_esm = true;
-                let spec = js_str_to_string(decl.source.value);
-                deps.insert(spec.clone());
-                let spec_json = serde_json::to_string(&spec).unwrap();
-                let var_name = next_mod_var(&spec);
+                let spec_js = decl.source.value;
+                if let Some(s) = spec_js.as_str() {
+                    deps.insert(s.to_string());
+                }
+                let var_name = stmt_mod_vars.get(&idx).copied().unwrap_or_else(&mut next_mod_var);
+                let req = make_require_call(&ast, spec_js);
                 if let Some(exported) = &decl.exported {
-                    // `export * as ns from './m'`
-                    let exported_name = module_export_name_str(exported);
+                    let exported_js = module_export_name_js(exported);
                     needs_interop_wildcard = true;
-                    require_lines.push(format!("var {var_name} = _interopRequireWildcard(require({spec_json}));"));
-                    getter_export_lines.push(define_getter_line(&exported_name, &var_name));
-                } else {
-                    require_lines.push(format!("var {var_name} = require({spec_json});"));
-                    star_export_lines.push(format!(
-                        "Object.keys({var_name}).forEach(function (key) {{ if (key === \"default\" || key === \"__esModule\") return; if (Object.prototype.hasOwnProperty.call(exports, key)) return; Object.defineProperty(exports, key, {{ enumerable: true, get: function () {{ return {var_name}[key]; }} }}); }});"
+                    require_stmts.push(make_var_decl(
+                        &ast,
+                        var_name,
+                        make_helper_call(&ast, "_interopRequireWildcard", req),
                     ));
+                    getter_stmts.push(make_define_getter(
+                        &ast,
+                        exported_js,
+                        make_ident_expr(&ast, var_name, SPAN),
+                    ));
+                } else {
+                    require_stmts.push(make_var_decl(&ast, var_name, req));
+                    star_stmts.push(make_star_export_stmt(&ast, var_name));
                 }
             }
             Statement::ExportDefaultDeclaration(decl) => {
                 has_esm = true;
                 match decl.unbox().declaration {
-                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(mut f) => {
                         if let Some(id) = &f.id {
-                            let name = id.name.to_string();
+                            let name = id.name;
                             if let Some(sym) = id.symbol_id.get() {
-                                local_exports.entry(sym).or_default().push("default".to_string());
+                                push_local_export(&mut local_exports, sym, JSStr::from("default"));
                             }
-                            hoisted_export_lines.push(export_assign("default", &name));
-                            body_items.push((Statement::FunctionDeclaration(f), vec![]));
+                            hoisted_export_names.insert("default".to_string());
+                            hoisted_exports.push((JSStr::from("default"), name));
+                            body_items.push((Statement::FunctionDeclaration(f), vec![], true));
                         } else {
-                            // Anonymous `export default function() {}`
-                            let expr_stmt = parse_stmt(allocator, "exports.default = 0;");
-                            let mut tmp_prog = Parser::new(allocator, "", SourceType::cjs()).parse().program;
-                            tmp_prog.body.push(Statement::FunctionDeclaration(f));
-                            let fn_src = oxc_codegen::Codegen::new().build(&tmp_prog).code;
-                            let fn_stmt = parse_stmt(allocator, &format!("exports.default = ({fn_src});"));
-                            let _ = expr_stmt;
+                            // In-place AST conversion: preserves all ReferenceIds, SymbolIds, and Spans!
+                            f.r#type = FunctionType::FunctionExpression;
+                            let stmt = make_export_assign_expr(
+                                &ast,
+                                JSStr::from("default"),
+                                Expression::FunctionExpression(f),
+                            );
                             init_void_exports.insert("default".to_string());
-                            body_items.push((fn_stmt, vec![]));
+                            body_items.push((stmt, vec![], true));
                         }
                     }
-                    ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    ExportDefaultDeclarationKind::ClassDeclaration(mut c) => {
                         if let Some(id) = &c.id {
-                            let name = id.name.to_string();
+                            let name = id.name;
                             if let Some(sym) = id.symbol_id.get() {
-                                local_exports.entry(sym).or_default().push("default".to_string());
+                                push_local_export(&mut local_exports, sym, JSStr::from("default"));
                             }
                             init_void_exports.insert("default".to_string());
                             body_items.push((
                                 Statement::ClassDeclaration(c),
-                                vec![export_assign("default", &name)],
+                                vec![(JSStr::from("default"), name)],
+                                true,
                             ));
                         } else {
-                            let mut tmp_prog = Parser::new(allocator, "", SourceType::cjs()).parse().program;
-                            tmp_prog.body.push(Statement::ClassDeclaration(c));
-                            let cls_src = oxc_codegen::Codegen::new().build(&tmp_prog).code;
-                            let cls_stmt = parse_stmt(allocator, &format!("exports.default = ({cls_src});"));
+                            // In-place AST conversion: preserves all ReferenceIds, SymbolIds, and Spans!
+                            c.r#type = ClassType::ClassExpression;
+                            let stmt = make_export_assign_expr(
+                                &ast,
+                                JSStr::from("default"),
+                                Expression::ClassExpression(c),
+                            );
                             init_void_exports.insert("default".to_string());
-                            body_items.push((cls_stmt, vec![]));
+                            body_items.push((stmt, vec![], true));
                         }
                     }
                     other => {
                         if let Ok(expr) = other.try_into() {
-                            let mut stmt = parse_stmt(allocator, "exports.default = 0;");
-                            if let Statement::ExpressionStatement(es) = &mut stmt {
-                                if let Expression::AssignmentExpression(ae) = &mut es.expression {
-                                    ae.right = expr;
-                                }
-                            }
+                            let stmt =
+                                make_export_assign_expr(&ast, JSStr::from("default"), expr);
                             init_void_exports.insert("default".to_string());
-                            body_items.push((stmt, vec![]));
+                            body_items.push((stmt, vec![], true));
                         }
                     }
                 }
             }
-            other => body_items.push((other, vec![])),
+            other => body_items.push((other, vec![], false)),
         }
     }
 
-    // Pass 2: walk every kept statement to:
-    //  - collect unbound `require(<static>)` & dynamic `import(<static>)`
-    //  - lower dynamic `import(expr)` to `Promise.resolve().then(() => _interopRequireWildcard(require(expr)))`
-    //  - rewrite imported identifier references (`SymbolId`) to `_mod.prop`
-    //  - mirror assignments/updates to exported local bindings onto `exports.<name>`
+    // Mirror top-level `var` redeclarations with initializers of exported bindings
+    // (e.g. `export var a = 1; var a = 2;` or `var a = 2; export var a = 1;`).
+    if !local_exports.is_empty() {
+        for (stmt, after, from_export_decl) in &mut body_items {
+            if *from_export_decl {
+                continue;
+            }
+            if let Statement::VariableDeclaration(v) = stmt {
+                if v.kind == VariableDeclarationKind::Var {
+                    collect_exported_var_inits(v, &local_exports, after);
+                }
+            }
+        }
+    }
+
+    // Pass 2: single fused AST walk for:
+    //  - detecting unsupported Decorator / AccessorProperty nodes
+    //  - `import.meta` -> `$ir_import_meta`
+    //  - unbound `require(<static>)` & dynamic `import(<static>)` dep collection
+    //  - dynamic `import(expr)` lowering (preserving `this`/`arguments`/`await`/`super`/eval order)
+    //  - imported identifier rewriting (`_ir_mN.prop` / `(0, _ir_mN.prop)(...)`, incl. parens & optional calls)
+    //  - mutable local export write mirroring (`=`, `++`, `for-in`, `for-of`, `for-await-of`, nested `var`)
+    let mut errors: Vec<String> = Vec::new();
     let mut rewriter = BodyRewriter {
         allocator,
+        ast: AstBuilder::new(allocator),
         scoping,
         import_refs: &import_refs,
         local_exports: &local_exports,
         deps: &mut deps,
         needs_interop_wildcard: &mut needs_interop_wildcard,
+        errors: &mut errors,
         tmp_counter: 0,
     };
-    for (stmt, _) in &mut body_items {
+    for (stmt, _, _) in &mut body_items {
         rewriter.visit_statement(stmt);
     }
 
-    // Assemble final program body
-    let mut prefix = String::new();
+    if !errors.is_empty() {
+        return CjsResult {
+            dependencies: vec![],
+            needs_interop_default: false,
+            needs_interop_wildcard: false,
+            errors,
+        };
+    }
+
+    // Pass 3: assemble final program body directly with AstBuilder.
+    let mut final_body: ArenaVec<'a, Statement<'a>> = ArenaVec::with_capacity_in(
+        1 + init_void_exports.len()
+            + hoisted_exports.len()
+            + getter_stmts.len()
+            + require_stmts.len()
+            + star_stmts.len()
+            + body_items.len()
+            + trailing_exports.len(),
+        &allocator,
+    );
+
     if has_esm {
-        prefix.push_str("\"use strict\";\n");
-        prefix.push_str("Object.defineProperty(exports, \"__esModule\", { value: true });\n");
+        // Prepend `"use strict";` whenever not already present, even when another
+        // directive like `"use client";` starts the file!
+        if !program.directives.iter().any(|d| d.directive == "use strict") {
+            program.directives.insert(0, Directive::new_use_strict(&ast));
+        }
+        final_body.push(make_esmodule_marker(&ast));
     }
-    if !extra_preamble_code.is_empty() {
-        prefix.push_str(extra_preamble_code);
-    }
+
     if has_esm {
         for name in &init_void_exports {
-            if !hoisted_export_lines.iter().any(|l| l.starts_with(&export_lhs(name))) {
-                prefix.push_str(&format!("{} = void 0;\n", export_lhs(name)));
+            if !hoisted_export_names.contains(name.as_str()) {
+                let name_js = JSStr::from(allocator.alloc_str(name));
+                final_body.push(make_export_assign_expr(
+                    &ast,
+                    name_js,
+                    Expression::new_void_0(SPAN, &ast),
+                ));
             }
         }
-        for line in &hoisted_export_lines {
-            prefix.push_str(line);
-            prefix.push('\n');
+        for (exp, loc) in hoisted_exports {
+            final_body.push(make_export_assign_ident(&ast, exp, loc));
         }
-        for line in &getter_export_lines {
-            prefix.push_str(line);
-            prefix.push('\n');
-        }
-        for line in &require_lines {
-            prefix.push_str(line);
-            prefix.push('\n');
-        }
-        for line in &star_export_lines {
-            prefix.push_str(line);
-            prefix.push('\n');
-        }
-    }
-    if needs_interop_default {
-        prefix.push_str(
-            "function _interopRequireDefault(e) { return e && e.__esModule ? e : { default: e }; }\n",
-        );
-    }
-    if needs_interop_wildcard {
-        prefix.push_str(
-            "function _interopRequireWildcard(e, t) { if (\"function\" == typeof WeakMap) var r = new WeakMap(), n = new WeakMap(); return (_interopRequireWildcard = function (e, t) { if (!t && e && e.__esModule) return e; var o, i, f = { __proto__: null, default: e }; if (null === e || \"object\" != typeof e && \"function\" != typeof e) return f; if (o = t ? n : r) { if (o.has(e)) return o.get(e); o.set(e, f); } for (var _t in e) \"default\" !== _t && {}.hasOwnProperty.call(e, _t) && ((i = (o = Object.defineProperty) && Object.getOwnPropertyDescriptor(e, _t)) && (i.get || i.set) ? o(f, _t, i) : f[_t] = e[_t]); return f; })(e, t); }\n",
-        );
+        final_body.extend(getter_stmts);
+        final_body.extend(require_stmts);
+        final_body.extend(star_stmts);
     }
 
-    let mut final_body: ArenaVec<'a, Statement<'a>> = ArenaVec::new_in(&allocator);
-    if !prefix.is_empty() {
-        let prefix_src = allocator.alloc_str(&prefix);
-        let mut parsed = Parser::new(allocator, prefix_src, SourceType::cjs()).parse();
-        ZeroSpans.visit_program(&mut parsed.program);
-        // Preserve `"use strict"` directive when present
-        if has_esm && program.directives.is_empty() {
-            program.directives = parsed.program.directives;
-        }
-        final_body.extend(parsed.program.body);
-    }
-
-    for (stmt, after_lines) in body_items {
+    for (stmt, after, _) in body_items {
         final_body.push(stmt);
-        for line in after_lines {
-            final_body.push(parse_stmt(allocator, &line));
+        for (exp, loc) in after {
+            final_body.push(make_export_assign_ident(&ast, exp, loc));
         }
     }
 
-    for line in trailing_export_lines {
-        final_body.push(parse_stmt(allocator, &line));
+    for (exp, loc) in trailing_exports {
+        final_body.push(make_export_assign_ident(&ast, exp, loc));
     }
 
     program.body = final_body;
-    deps.into_iter().collect()
+    CjsResult {
+        dependencies: deps.into_iter().collect(),
+        needs_interop_default,
+        needs_interop_wildcard,
+        errors,
+    }
+}
+
+fn push_local_export<'a>(
+    local_exports: &mut FxHashMap<SymbolId, Vec<JSStr<'a>>>,
+    sym: SymbolId,
+    name: JSStr<'a>,
+) {
+    let list = local_exports.entry(sym).or_default();
+    if !list.contains(&name) {
+        list.push(name);
+    }
+}
+
+fn collect_exported_var_inits<'a>(
+    v: &VariableDeclaration<'a>,
+    local_exports: &FxHashMap<SymbolId, Vec<JSStr<'a>>>,
+    out: &mut Vec<(JSStr<'a>, Ident<'a>)>,
+) {
+    for d in &v.declarations {
+        if d.init.is_none() {
+            continue;
+        }
+        collect_binding_symbols(&d.id, &mut |name, sym| {
+            if let Some(exps) = local_exports.get(&sym) {
+                for &exp in exps {
+                    out.push((exp, name));
+                }
+            }
+        });
+    }
 }
 
 struct BodyRewriter<'a, 'b> {
     allocator: &'a Allocator,
+    ast: AstBuilder<'a>,
     scoping: &'b Scoping,
-    import_refs: &'b HashMap<SymbolId, ImportRef>,
-    local_exports: &'b HashMap<SymbolId, Vec<String>>,
+    import_refs: &'b FxHashMap<SymbolId, ImportRef<'a>>,
+    local_exports: &'b FxHashMap<SymbolId, Vec<JSStr<'a>>>,
     deps: &'b mut BTreeSet<String>,
     needs_interop_wildcard: &'b mut bool,
+    errors: &'b mut Vec<String>,
     tmp_counter: usize,
 }
 
 impl<'a, 'b> BodyRewriter<'a, 'b> {
+    #[inline]
     fn resolve_symbol(&self, id: &IdentifierReference<'a>) -> Option<SymbolId> {
         id.reference_id
             .get()
             .and_then(|rid| self.scoping.get_reference(rid).symbol_id())
     }
 
-    fn make_member_expr(&self, imp: &ImportRef, span: Span) -> Expression<'a> {
-        let mut expr = parse_expr(self.allocator, &member_access(&imp.var_name, &imp.prop_name));
-        stamp_expr_span(&mut expr, span);
-        expr
+    fn collect_exported_for_left(
+        &self,
+        left: &ForStatementLeft<'a>,
+        out: &mut Vec<(JSStr<'a>, Ident<'a>)>,
+    ) {
+        match left {
+            ForStatementLeft::VariableDeclaration(v) => {
+                if v.kind == VariableDeclarationKind::Var {
+                    for d in &v.declarations {
+                        collect_binding_symbols(&d.id, &mut |name, sym| {
+                            if let Some(exp_names) = self.local_exports.get(&sym) {
+                                for &exp in exp_names {
+                                    out.push((exp, name));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            other => {
+                if let Some(at) = other.as_assignment_target() {
+                    self.collect_exported_target_names(at, out);
+                }
+            }
+        }
     }
 
-    fn make_indirect_call_callee(&self, imp: &ImportRef, span: Span) -> Expression<'a> {
-        let mut expr = parse_expr(
-            self.allocator,
-            &format!("(0, {})", member_access(&imp.var_name, &imp.prop_name)),
-        );
-        stamp_expr_span(&mut expr, span);
-        expr
+    fn prepend_exports_to_loop_body(
+        &self,
+        body: &mut Statement<'a>,
+        mutated: &[(JSStr<'a>, Ident<'a>)],
+    ) {
+        if let Statement::BlockStatement(block) = body {
+            let mut new_stmts =
+                ArenaVec::with_capacity_in(mutated.len() + block.body.len(), &self.ast);
+            for &(exp, loc) in mutated {
+                new_stmts.push(make_export_assign_ident(&self.ast, exp, loc));
+            }
+            new_stmts.extend(block.body.drain(..));
+            block.body = new_stmts;
+        } else {
+            let dummy = Statement::EmptyStatement(EmptyStatement::boxed(SPAN, &self.ast));
+            let orig = std::mem::replace(body, dummy);
+            let mut new_stmts = ArenaVec::with_capacity_in(mutated.len() + 1, &self.ast);
+            for &(exp, loc) in mutated {
+                new_stmts.push(make_export_assign_ident(&self.ast, exp, loc));
+            }
+            new_stmts.push(orig);
+            *body = Statement::BlockStatement(BlockStatement::boxed(SPAN, new_stmts, &self.ast));
+        }
     }
 
-    fn collect_exported_target_names(&self, target: &AssignmentTarget<'a>, out: &mut Vec<(String, String)>) {
+    fn collect_exported_target_names(
+        &self,
+        target: &AssignmentTarget<'a>,
+        out: &mut Vec<(JSStr<'a>, Ident<'a>)>,
+    ) {
         match target {
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
                 if let Some(sym) = self.resolve_symbol(id) {
                     if let Some(exp_names) = self.local_exports.get(&sym) {
-                        for exp in exp_names {
-                            out.push((exp.clone(), id.name.to_string()));
+                        for &exp in exp_names {
+                            out.push((exp, id.name));
                         }
                     }
                 }
@@ -558,8 +745,8 @@ impl<'a, 'b> BodyRewriter<'a, 'b> {
                         AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
                             if let Some(sym) = self.resolve_symbol(&p.binding) {
                                 if let Some(exp_names) = self.local_exports.get(&sym) {
-                                    for exp in exp_names {
-                                        out.push((exp.clone(), p.binding.name.to_string()));
+                                    for &exp in exp_names {
+                                        out.push((exp, p.binding.name));
                                     }
                                 }
                             }
@@ -580,7 +767,7 @@ impl<'a, 'b> BodyRewriter<'a, 'b> {
     fn collect_maybe_default_target_names(
         &self,
         t: &AssignmentTargetMaybeDefault<'a>,
-        out: &mut Vec<(String, String)>,
+        out: &mut Vec<(JSStr<'a>, Ident<'a>)>,
     ) {
         match t {
             AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
@@ -593,18 +780,192 @@ impl<'a, 'b> BodyRewriter<'a, 'b> {
             }
         }
     }
+
+    fn wrap_export_mutation(
+        &mut self,
+        orig: Expression<'a>,
+        mutated: &[(JSStr<'a>, Ident<'a>)],
+        prefix: &str,
+    ) -> Expression<'a> {
+        let tmp_str = self
+            .allocator
+            .alloc_str(&format!("{prefix}{}", self.tmp_counter));
+        self.tmp_counter += 1;
+        let tmp_ident = Ident::from(tmp_str);
+
+        let mut stmts = ArenaVec::with_capacity_in(mutated.len() + 1, &self.ast);
+        for &(exp, loc) in mutated {
+            stmts.push(make_export_assign_ident(&self.ast, exp, loc));
+        }
+        stmts.push(Statement::ReturnStatement(ReturnStatement::boxed(
+            SPAN,
+            Some(make_ident_expr(&self.ast, tmp_ident, SPAN)),
+            &self.ast,
+        )));
+
+        let mut params = ArenaVec::with_capacity_in(1, &self.ast);
+        params.push(FormalParameter::new(
+            SPAN,
+            ArenaVec::new_in(&self.ast),
+            BindingPattern::BindingIdentifier(BindingIdentifier::boxed(
+                SPAN, tmp_ident, &self.ast,
+            )),
+            None,
+            None,
+            false,
+            None,
+            false,
+            false,
+            &self.ast,
+        ));
+
+        let fn_expr = Expression::FunctionExpression(Function::boxed(
+            SPAN,
+            FunctionType::FunctionExpression,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            FormalParameters::boxed(
+                SPAN,
+                FormalParameterKind::FormalParameter,
+                params,
+                None,
+                &self.ast,
+            ),
+            None,
+            Some(FunctionBody::boxed(
+                SPAN,
+                ArenaVec::new_in(&self.ast),
+                stmts,
+                &self.ast,
+            )),
+            &self.ast,
+        ));
+
+        let mut args = ArenaVec::with_capacity_in(1, &self.ast);
+        args.push(Argument::from(orig));
+        Expression::CallExpression(CallExpression::boxed(
+            SPAN,
+            Expression::ParenthesizedExpression(ParenthesizedExpression::boxed(
+                SPAN, fn_expr, &self.ast,
+            )),
+            None,
+            args,
+            false,
+            &self.ast,
+        ))
+    }
 }
 
 impl<'a, 'b> VisitMut<'a> for BodyRewriter<'a, 'b> {
+    fn visit_decorator(&mut self, _it: &mut Decorator<'a>) {
+        if self.errors.is_empty() {
+            self.errors
+                .push("Decorators syntax is not supported".to_string());
+        }
+    }
+
+    fn visit_accessor_property(&mut self, _it: &mut AccessorProperty<'a>) {
+        if self.errors.is_empty() {
+            self.errors
+                .push("Decorators syntax is not supported".to_string());
+        }
+    }
+
+    fn visit_for_in_statement(&mut self, it: &mut ForInStatement<'a>) {
+        let mut mutated = Vec::new();
+        if !self.local_exports.is_empty() {
+            self.collect_exported_for_left(&it.left, &mut mutated);
+        }
+        walk_mut::walk_for_in_statement(self, it);
+        if !mutated.is_empty() {
+            self.prepend_exports_to_loop_body(&mut it.body, &mutated);
+        }
+    }
+
+    fn visit_for_of_statement(&mut self, it: &mut ForOfStatement<'a>) {
+        let mut mutated = Vec::new();
+        if !self.local_exports.is_empty() {
+            self.collect_exported_for_left(&it.left, &mut mutated);
+        }
+        walk_mut::walk_for_of_statement(self, it);
+        if !mutated.is_empty() {
+            self.prepend_exports_to_loop_body(&mut it.body, &mutated);
+        }
+    }
+
+    fn visit_statements(&mut self, stmts: &mut ArenaVec<'a, Statement<'a>>) {
+        walk_mut::walk_statements(self, stmts);
+        if self.local_exports.is_empty() {
+            return;
+        }
+        // Check whether any `var` redeclaration inside this block/switch assigns to an exported symbol.
+        let has_var_export = stmts.iter().any(|s| {
+            if let Statement::VariableDeclaration(v) = s {
+                if v.kind == VariableDeclarationKind::Var {
+                    let mut tmp = Vec::new();
+                    collect_exported_var_inits(v, self.local_exports, &mut tmp);
+                    return !tmp.is_empty();
+                }
+            }
+            false
+        });
+        if !has_var_export {
+            return;
+        }
+        let mut out = ArenaVec::with_capacity_in(stmts.len() + 2, &self.ast);
+        for s in stmts.drain(..) {
+            let mut after = Vec::new();
+            if let Statement::VariableDeclaration(v) = &s {
+                if v.kind == VariableDeclarationKind::Var {
+                    collect_exported_var_inits(v, self.local_exports, &mut after);
+                }
+            }
+            out.push(s);
+            for (exp, loc) in after {
+                out.push(make_export_assign_ident(&self.ast, exp, loc));
+            }
+        }
+        *stmts = out;
+    }
+
+    fn visit_if_statement(&mut self, it: &mut IfStatement<'a>) {
+        walk_mut::walk_if_statement(self, it);
+        if self.local_exports.is_empty() {
+            return;
+        }
+        for branch in [Some(&mut it.consequent), it.alternate.as_mut()].into_iter().flatten() {
+            let mut after = Vec::new();
+            if let Statement::VariableDeclaration(v) = &*branch {
+                if v.kind == VariableDeclarationKind::Var {
+                    collect_exported_var_inits(v, self.local_exports, &mut after);
+                }
+            }
+            if !after.is_empty() {
+                let dummy = Statement::EmptyStatement(EmptyStatement::boxed(SPAN, &self.ast));
+                let orig = std::mem::replace(branch, dummy);
+                let mut block_stmts = ArenaVec::with_capacity_in(1 + after.len(), &self.ast);
+                block_stmts.push(orig);
+                for (exp, loc) in after {
+                    block_stmts.push(make_export_assign_ident(&self.ast, exp, loc));
+                }
+                *branch =
+                    Statement::BlockStatement(BlockStatement::boxed(SPAN, block_stmts, &self.ast));
+            }
+        }
+    }
+
     fn visit_object_property(&mut self, it: &mut ObjectProperty<'a>) {
-        // Expand `{ importedName }` shorthand -> `{ importedName: _mod.prop }`
         if it.shorthand {
             if let Expression::Identifier(id) = &it.value {
                 if let Some(sym) = self.resolve_symbol(id) {
                     if let Some(imp) = self.import_refs.get(&sym) {
                         let span = id.span;
                         it.shorthand = false;
-                        it.value = self.make_member_expr(imp, span);
+                        it.value = make_member_expr(&self.ast, imp, span);
                         return;
                     }
                 }
@@ -614,7 +975,7 @@ impl<'a, 'b> VisitMut<'a> for BodyRewriter<'a, 'b> {
     }
 
     fn visit_call_expression(&mut self, it: &mut CallExpression<'a>) {
-        // 1. Scoped `require(<static>)` dependency collection
+        // 1. Bare unbound `require(<static>)` dependency collection.
         if let Expression::Identifier(id) = &it.callee {
             if id.name == "require" && self.resolve_symbol(id).is_none() {
                 if let Some(arg) = it.arguments.first() {
@@ -622,30 +983,39 @@ impl<'a, 'b> VisitMut<'a> for BodyRewriter<'a, 'b> {
                         self.deps.insert(spec);
                     }
                 }
-            } else if let Some(sym) = self.resolve_symbol(id) {
-                // Direct call to an imported binding: `foo(...)` -> `(0, _mod.foo)(...)`
-                // so `this` inside `foo` is `undefined` per ESM spec.
-                if let Some(imp) = self.import_refs.get(&sym) {
-                    let span = id.span;
-                    it.callee = self.make_indirect_call_callee(imp, span);
-                    for arg in &mut it.arguments {
-                        self.visit_argument(arg);
+            }
+        }
+
+        // 2. Direct or parenthesized call (including optional call `(fn)?.()`) to an imported binding:
+        //    `fn(...)` / `(fn)(...)` / `(fn)?.(...)` -> `(0, _ir_m0.fn)(...)` / `(0, _ir_m0.fn)?.(...)`
+        if !self.import_refs.is_empty() {
+            if let Expression::Identifier(id) = peel_parens(&it.callee) {
+                if let Some(sym) = self.resolve_symbol(id) {
+                    if let Some(imp) = self.import_refs.get(&sym) {
+                        let span = id.span;
+                        it.callee = make_indirect_call_callee(&self.ast, imp, span);
+                        for arg in &mut it.arguments {
+                            self.visit_argument(arg);
+                        }
+                        return;
                     }
-                    return;
                 }
             }
         }
+
         walk_mut::walk_call_expression(self, it);
     }
 
     fn visit_tagged_template_expression(&mut self, it: &mut TaggedTemplateExpression<'a>) {
-        if let Expression::Identifier(id) = &it.tag {
-            if let Some(sym) = self.resolve_symbol(id) {
-                if let Some(imp) = self.import_refs.get(&sym) {
-                    let span = id.span;
-                    it.tag = self.make_indirect_call_callee(imp, span);
-                    self.visit_template_literal(&mut it.quasi);
-                    return;
+        if !self.import_refs.is_empty() {
+            if let Expression::Identifier(id) = peel_parens(&it.tag) {
+                if let Some(sym) = self.resolve_symbol(id) {
+                    if let Some(imp) = self.import_refs.get(&sym) {
+                        let span = id.span;
+                        it.tag = make_indirect_call_callee(&self.ast, imp, span);
+                        self.visit_template_literal(&mut it.quasi);
+                        return;
+                    }
                 }
             }
         }
@@ -653,121 +1023,765 @@ impl<'a, 'b> VisitMut<'a> for BodyRewriter<'a, 'b> {
     }
 
     fn visit_expression(&mut self, it: &mut Expression<'a>) {
-        // Handle dynamic `import(expr)`
+        // Rewrite `import.meta` -> `$ir_import_meta` directly (zero ReplaceGlobalDefines / zero extra SemanticBuilder!)
+        if let Expression::ImportMeta(im) = it {
+            let span = im.span;
+            *it = make_ident_expr(&self.ast, Ident::from("$ir_import_meta"), span);
+            return;
+        }
+
+        // Dynamic `import(expr)`
         if matches!(it, Expression::ImportExpression(_)) {
             walk_mut::walk_expression(self, it);
-            let dummy = parse_expr(self.allocator, "0");
+            let dummy = Expression::new_number_0(SPAN, &self.ast);
             let prev = std::mem::replace(it, dummy);
             if let Expression::ImportExpression(imp_expr) = prev {
-                if let Some(spec) = eval_static_string_expr(&imp_expr.source) {
-                    self.deps.insert(spec);
-                }
                 *self.needs_interop_wildcard = true;
-                let mut wrapper = parse_expr(
-                    self.allocator,
-                    "Promise.resolve().then(function () { return _interopRequireWildcard(require(0)); })",
-                );
-                // Splice the original source expression into `require(0)`
-                if let Expression::CallExpression(then_call) = &mut wrapper {
-                    if let Some(Argument::FunctionExpression(fn_expr)) = then_call.arguments.first_mut() {
-                        if let Some(body) = &mut fn_expr.body {
-                            if let Some(Statement::ReturnStatement(ret)) = body.statements.first_mut() {
-                                if let Some(Expression::CallExpression(wc_call)) = &mut ret.argument {
-                                    if let Some(Argument::CallExpression(req_call)) = wc_call.arguments.first_mut() {
-                                        if let Some(arg) = req_call.arguments.first_mut() {
-                                            *arg = Argument::from(imp_expr.unbox().source);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                let source = imp_expr.unbox().source;
+                if let Some(spec) = eval_static_string_expr(&source) {
+                    self.deps.insert(spec);
+                    *it = make_static_dynamic_import_expr(&self.ast, source);
+                } else {
+                    *it = make_expr_dynamic_import_expr(&self.ast, source);
                 }
-                *it = wrapper;
                 return;
             }
         }
 
-        // Handle plain identifier reference to an imported binding
+        // Plain identifier reference to an imported binding
         if let Expression::Identifier(id) = it {
-            if let Some(sym) = self.resolve_symbol(id) {
-                if let Some(imp) = self.import_refs.get(&sym) {
-                    let span = id.span;
-                    *it = self.make_member_expr(imp, span);
-                    return;
+            if !self.import_refs.is_empty() {
+                if let Some(sym) = self.resolve_symbol(id) {
+                    if let Some(imp) = self.import_refs.get(&sym) {
+                        let span = id.span;
+                        *it = make_member_expr(&self.ast, imp, span);
+                        return;
+                    }
                 }
             }
             return;
         }
 
-        // Handle assignments to exported mutable bindings (`x = rhs`, `x += rhs`, `({ x } = obj)`)
+        // Assignments to exported mutable bindings
         if let Expression::AssignmentExpression(ae) = it {
-            let mut mutated = Vec::new();
-            self.collect_exported_target_names(&ae.left, &mut mutated);
-            walk_mut::walk_expression(self, it);
-            if !mutated.is_empty() {
-                let dummy = parse_expr(self.allocator, "0");
-                let orig = std::mem::replace(it, dummy);
-                let tmp = format!("_exp{}", self.tmp_counter);
-                self.tmp_counter += 1;
-                let mut seq_src = format!("(function ({tmp}) {{ ");
-                for (exp, loc) in &mutated {
-                    seq_src.push_str(&format!("{} = {loc}; ", export_lhs(exp)));
+            if !self.local_exports.is_empty() {
+                let mut mutated = Vec::new();
+                self.collect_exported_target_names(&ae.left, &mut mutated);
+                walk_mut::walk_expression(self, it);
+                if !mutated.is_empty() {
+                    let dummy = Expression::new_number_0(SPAN, &self.ast);
+                    let orig = std::mem::replace(it, dummy);
+                    *it = self.wrap_export_mutation(orig, &mutated, "_ir_e");
                 }
-                seq_src.push_str(&format!("return {tmp}; }})(0)"));
-                let mut wrapped = parse_expr(self.allocator, &seq_src);
-                if let Expression::CallExpression(call) = &mut wrapped {
-                    if let Some(arg) = call.arguments.first_mut() {
-                        *arg = Argument::from(orig);
-                    }
-                }
-                *it = wrapped;
                 return;
             }
-            return;
         }
 
-        // Handle update expressions on exported mutable bindings (`x++`, `++x`, `x--`, `--x`)
+        // Update expressions on exported mutable bindings
         if let Expression::UpdateExpression(ue) = it {
-            let mutated: Option<(Vec<String>, String)> = match &ue.argument {
-                SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => self
-                    .resolve_symbol(id)
-                    .and_then(|sym| self.local_exports.get(&sym).cloned())
-                    .map(|exps| (exps, id.name.to_string())),
-                _ => None,
-            };
-            walk_mut::walk_expression(self, it);
-            if let Some((exps, loc)) = mutated {
-                let dummy = parse_expr(self.allocator, "0");
-                let orig = std::mem::replace(it, dummy);
-                let tmp = format!("_upd{}", self.tmp_counter);
-                self.tmp_counter += 1;
-                let mut seq_src = format!("(function ({tmp}) {{ ");
-                for exp in &exps {
-                    seq_src.push_str(&format!("{} = {loc}; ", export_lhs(exp)));
+            if !self.local_exports.is_empty() {
+                let mutated: Option<Vec<(JSStr<'a>, Ident<'a>)>> = match &ue.argument {
+                    SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => self
+                        .resolve_symbol(id)
+                        .and_then(|sym| self.local_exports.get(&sym))
+                        .map(|exps| exps.iter().map(|&e| (e, id.name)).collect()),
+                    _ => None,
+                };
+                walk_mut::walk_expression(self, it);
+                if let Some(pairs) = mutated {
+                    let dummy = Expression::new_number_0(SPAN, &self.ast);
+                    let orig = std::mem::replace(it, dummy);
+                    *it = self.wrap_export_mutation(orig, &pairs, "_ir_u");
                 }
-                seq_src.push_str(&format!("return {tmp}; }})(0)"));
-                let mut wrapped = parse_expr(self.allocator, &seq_src);
-                if let Expression::CallExpression(call) = &mut wrapped {
-                    if let Some(arg) = call.arguments.first_mut() {
-                        *arg = Argument::from(orig);
-                    }
-                }
-                *it = wrapped;
                 return;
             }
-            return;
         }
 
         walk_mut::walk_expression(self, it);
     }
 }
 
-fn collect_binding_symbols(pat: &BindingPattern<'_>, out: &mut Vec<(String, SymbolId)>) {
+#[inline]
+fn peel_parens<'a, 'b>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
+    while let Expression::ParenthesizedExpression(p) = expr {
+        expr = &p.expression;
+    }
+    expr
+}
+
+// --- AstBuilder helpers (zero Parser, zero ZeroSpans!) ---
+
+#[inline]
+fn make_ident_expr<'a>(ast: &AstBuilder<'a>, name: Ident<'a>, span: Span) -> Expression<'a> {
+    Expression::Identifier(IdentifierReference::boxed(span, name, ast))
+}
+
+#[inline]
+fn make_member_expr<'a>(ast: &AstBuilder<'a>, imp: &ImportRef<'a>, span: Span) -> Expression<'a> {
+    let obj = make_ident_expr(ast, imp.var_name, span);
+    if imp.prop_is_ident {
+        let prop_ident = Ident::from(imp.prop_name.as_str().unwrap_or(""));
+        Expression::StaticMemberExpression(StaticMemberExpression::boxed(
+            span,
+            obj,
+            IdentifierName::new(span, prop_ident, ast),
+            false,
+            ast,
+        ))
+    } else {
+        Expression::ComputedMemberExpression(ComputedMemberExpression::boxed(
+            span,
+            obj,
+            Expression::StringLiteral(StringLiteral::boxed(span, imp.prop_name, None, ast)),
+            false,
+            ast,
+        ))
+    }
+}
+
+#[inline]
+fn make_indirect_call_callee<'a>(
+    ast: &AstBuilder<'a>,
+    imp: &ImportRef<'a>,
+    span: Span,
+) -> Expression<'a> {
+    let mut exprs = ArenaVec::with_capacity_in(2, ast);
+    exprs.push(Expression::new_number_0(span, ast));
+    exprs.push(make_member_expr(ast, imp, span));
+    Expression::ParenthesizedExpression(ParenthesizedExpression::boxed(
+        span,
+        Expression::SequenceExpression(SequenceExpression::boxed(span, exprs, ast)),
+        ast,
+    ))
+}
+
+fn make_require_call<'a>(ast: &AstBuilder<'a>, spec: JSStr<'a>) -> Expression<'a> {
+    let mut args = ArenaVec::with_capacity_in(1, ast);
+    args.push(Argument::StringLiteral(StringLiteral::boxed(
+        SPAN, spec, None, ast,
+    )));
+    Expression::CallExpression(CallExpression::boxed(
+        SPAN,
+        make_ident_expr(ast, Ident::from("require"), SPAN),
+        None,
+        args,
+        false,
+        ast,
+    ))
+}
+
+fn make_helper_call<'a>(
+    ast: &AstBuilder<'a>,
+    helper: &'static str,
+    arg: Expression<'a>,
+) -> Expression<'a> {
+    let mut args = ArenaVec::with_capacity_in(1, ast);
+    args.push(Argument::from(arg));
+    Expression::CallExpression(CallExpression::boxed(
+        SPAN,
+        make_ident_expr(ast, Ident::from(helper), SPAN),
+        None,
+        args,
+        false,
+        ast,
+    ))
+}
+
+fn make_var_decl<'a>(ast: &AstBuilder<'a>, name: Ident<'a>, init: Expression<'a>) -> Statement<'a> {
+    let mut decls = ArenaVec::with_capacity_in(1, ast);
+    decls.push(VariableDeclarator::new(
+        SPAN,
+        BindingPattern::BindingIdentifier(BindingIdentifier::boxed(SPAN, name, ast)),
+        None,
+        Some(init),
+        false,
+        ast,
+    ));
+    Statement::VariableDeclaration(VariableDeclaration::boxed(
+        SPAN,
+        VariableDeclarationKind::Var,
+        decls,
+        false,
+        ast,
+    ))
+}
+
+fn make_export_target<'a>(ast: &AstBuilder<'a>, exported: JSStr<'a>) -> AssignmentTarget<'a> {
+    let obj = make_ident_expr(ast, Ident::from("exports"), SPAN);
+    if let Some(s) = exported.as_str() {
+        if is_valid_js_ident(s) {
+            return AssignmentTarget::StaticMemberExpression(StaticMemberExpression::boxed(
+                SPAN,
+                obj,
+                IdentifierName::new(SPAN, Ident::from(s), ast),
+                false,
+                ast,
+            ));
+        }
+    }
+    AssignmentTarget::ComputedMemberExpression(ComputedMemberExpression::boxed(
+        SPAN,
+        obj,
+        Expression::StringLiteral(StringLiteral::boxed(SPAN, exported, None, ast)),
+        false,
+        ast,
+    ))
+}
+
+fn make_export_assign_expr<'a>(
+    ast: &AstBuilder<'a>,
+    exported: JSStr<'a>,
+    rhs: Expression<'a>,
+) -> Statement<'a> {
+    let lhs = make_export_target(ast, exported);
+    Statement::ExpressionStatement(ExpressionStatement::boxed(
+        SPAN,
+        Expression::AssignmentExpression(AssignmentExpression::boxed(
+            SPAN,
+            AssignmentOperator::Assign,
+            lhs,
+            rhs,
+            ast,
+        )),
+        ast,
+    ))
+}
+
+fn make_export_assign_ident<'a>(
+    ast: &AstBuilder<'a>,
+    exported: JSStr<'a>,
+    local: Ident<'a>,
+) -> Statement<'a> {
+    make_export_assign_expr(ast, exported, make_ident_expr(ast, local, SPAN))
+}
+
+fn make_esmodule_marker<'a>(ast: &AstBuilder<'a>) -> Statement<'a> {
+    let mut props = ArenaVec::with_capacity_in(1, ast);
+    props.push(ObjectPropertyKind::ObjectProperty(ObjectProperty::boxed(
+        SPAN,
+        PropertyKey::StaticIdentifier(IdentifierName::boxed(SPAN, Ident::from("value"), ast)),
+        Expression::BooleanLiteral(BooleanLiteral::boxed(SPAN, true, ast)),
+        false,
+        ast,
+    )));
+    make_define_property_stmt(
+        ast,
+        Expression::StringLiteral(StringLiteral::boxed(
+            SPAN,
+            JSStr::from("__esModule"),
+            None,
+            ast,
+        )),
+        Expression::ObjectExpression(ObjectExpression::boxed(SPAN, props, ast)),
+    )
+}
+
+fn make_define_getter<'a>(
+    ast: &AstBuilder<'a>,
+    exported: JSStr<'a>,
+    value_expr: Expression<'a>,
+) -> Statement<'a> {
+    let mut ret_stmts = ArenaVec::with_capacity_in(1, ast);
+    ret_stmts.push(Statement::ReturnStatement(ReturnStatement::boxed(
+        SPAN,
+        Some(value_expr),
+        ast,
+    )));
+    let getter_fn = Expression::FunctionExpression(Function::boxed(
+        SPAN,
+        FunctionType::FunctionExpression,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        FormalParameters::boxed(
+            SPAN,
+            FormalParameterKind::FormalParameter,
+            ArenaVec::new_in(ast),
+            None,
+            ast,
+        ),
+        None,
+        Some(FunctionBody::boxed(SPAN, ArenaVec::new_in(ast), ret_stmts, ast)),
+        ast,
+    ));
+
+    let mut props = ArenaVec::with_capacity_in(2, ast);
+    props.push(ObjectPropertyKind::ObjectProperty(ObjectProperty::boxed(
+        SPAN,
+        PropertyKey::StaticIdentifier(IdentifierName::boxed(
+            SPAN,
+            Ident::from("enumerable"),
+            ast,
+        )),
+        Expression::BooleanLiteral(BooleanLiteral::boxed(SPAN, true, ast)),
+        false,
+        ast,
+    )));
+    props.push(ObjectPropertyKind::ObjectProperty(ObjectProperty::boxed(
+        SPAN,
+        PropertyKey::StaticIdentifier(IdentifierName::boxed(SPAN, Ident::from("get"), ast)),
+        getter_fn,
+        false,
+        ast,
+    )));
+
+    make_define_property_stmt(
+        ast,
+        Expression::StringLiteral(StringLiteral::boxed(SPAN, exported, None, ast)),
+        Expression::ObjectExpression(ObjectExpression::boxed(SPAN, props, ast)),
+    )
+}
+
+fn make_define_property_stmt<'a>(
+    ast: &AstBuilder<'a>,
+    key_expr: Expression<'a>,
+    desc_expr: Expression<'a>,
+) -> Statement<'a> {
+    let callee = Expression::StaticMemberExpression(StaticMemberExpression::boxed(
+        SPAN,
+        make_ident_expr(ast, Ident::from("Object"), SPAN),
+        IdentifierName::new(SPAN, Ident::from("defineProperty"), ast),
+        false,
+        ast,
+    ));
+    let mut args = ArenaVec::with_capacity_in(3, ast);
+    args.push(Argument::from(make_ident_expr(
+        ast,
+        Ident::from("exports"),
+        SPAN,
+    )));
+    args.push(Argument::from(key_expr));
+    args.push(Argument::from(desc_expr));
+    Statement::ExpressionStatement(ExpressionStatement::boxed(
+        SPAN,
+        Expression::CallExpression(CallExpression::boxed(SPAN, callee, None, args, false, ast)),
+        ast,
+    ))
+}
+
+/// Static string literal dynamic import:
+/// `Promise.resolve().then(function () { return _interopRequireWildcard(require("./lit")); })`
+fn make_static_dynamic_import_expr<'a>(
+    ast: &AstBuilder<'a>,
+    source_expr: Expression<'a>,
+) -> Expression<'a> {
+    let mut req_args = ArenaVec::with_capacity_in(1, ast);
+    req_args.push(Argument::from(source_expr));
+    let req_call = Expression::CallExpression(CallExpression::boxed(
+        SPAN,
+        make_ident_expr(ast, Ident::from("require"), SPAN),
+        None,
+        req_args,
+        false,
+        ast,
+    ));
+    let wc_call = make_helper_call(ast, "_interopRequireWildcard", req_call);
+
+    let mut ret_stmts = ArenaVec::with_capacity_in(1, ast);
+    ret_stmts.push(Statement::ReturnStatement(ReturnStatement::boxed(
+        SPAN,
+        Some(wc_call),
+        ast,
+    )));
+    let cb = Expression::FunctionExpression(Function::boxed(
+        SPAN,
+        FunctionType::FunctionExpression,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        FormalParameters::boxed(
+            SPAN,
+            FormalParameterKind::FormalParameter,
+            ArenaVec::new_in(ast),
+            None,
+            ast,
+        ),
+        None,
+        Some(FunctionBody::boxed(SPAN, ArenaVec::new_in(ast), ret_stmts, ast)),
+        ast,
+    ));
+
+    let resolve_call = Expression::CallExpression(CallExpression::boxed(
+        SPAN,
+        Expression::StaticMemberExpression(StaticMemberExpression::boxed(
+            SPAN,
+            make_ident_expr(ast, Ident::from("Promise"), SPAN),
+            IdentifierName::new(SPAN, Ident::from("resolve"), ast),
+            false,
+            ast,
+        )),
+        None,
+        ArenaVec::new_in(ast),
+        false,
+        ast,
+    ));
+    let then_callee = Expression::StaticMemberExpression(StaticMemberExpression::boxed(
+        SPAN,
+        resolve_call,
+        IdentifierName::new(SPAN, Ident::from("then"), ast),
+        false,
+        ast,
+    ));
+    let mut then_args = ArenaVec::with_capacity_in(1, ast);
+    then_args.push(Argument::from(cb));
+    Expression::CallExpression(CallExpression::boxed(
+        SPAN,
+        then_callee,
+        None,
+        then_args,
+        false,
+        ast,
+    ))
+}
+
+/// Non-literal dynamic import: evaluates `source_expr` synchronously in the outer scope
+/// (preserving `this`, `arguments`, `await`, `super`, and evaluation order):
+/// `Promise.resolve(expr).then(function (_s) { return _interopRequireWildcard(require(`${_s}`)); })`
+fn make_expr_dynamic_import_expr<'a>(
+    ast: &AstBuilder<'a>,
+    source_expr: Expression<'a>,
+) -> Expression<'a> {
+    let param_ident = Ident::from("_s");
+
+    let mut quasis = ArenaVec::with_capacity_in(2, ast);
+    quasis.push(TemplateElement::new(
+        SPAN,
+        TemplateElementValue {
+            raw: Str::from(""),
+            cooked: Some(JSStr::from("")),
+        },
+        false,
+        ast,
+    ));
+    quasis.push(TemplateElement::new(
+        SPAN,
+        TemplateElementValue {
+            raw: Str::from(""),
+            cooked: Some(JSStr::from("")),
+        },
+        true,
+        ast,
+    ));
+    let mut exprs = ArenaVec::with_capacity_in(1, ast);
+    exprs.push(make_ident_expr(ast, param_ident, SPAN));
+    let tpl = Expression::TemplateLiteral(TemplateLiteral::boxed(SPAN, quasis, exprs, ast));
+
+    let mut req_args = ArenaVec::with_capacity_in(1, ast);
+    req_args.push(Argument::from(tpl));
+    let req_call = Expression::CallExpression(CallExpression::boxed(
+        SPAN,
+        make_ident_expr(ast, Ident::from("require"), SPAN),
+        None,
+        req_args,
+        false,
+        ast,
+    ));
+    let wc_call = make_helper_call(ast, "_interopRequireWildcard", req_call);
+
+    let mut ret_stmts = ArenaVec::with_capacity_in(1, ast);
+    ret_stmts.push(Statement::ReturnStatement(ReturnStatement::boxed(
+        SPAN,
+        Some(wc_call),
+        ast,
+    )));
+
+    let mut params = ArenaVec::with_capacity_in(1, ast);
+    params.push(FormalParameter::new(
+        SPAN,
+        ArenaVec::new_in(ast),
+        BindingPattern::BindingIdentifier(BindingIdentifier::boxed(SPAN, param_ident, ast)),
+        None,
+        None,
+        false,
+        None,
+        false,
+        false,
+        ast,
+    ));
+
+    let cb = Expression::FunctionExpression(Function::boxed(
+        SPAN,
+        FunctionType::FunctionExpression,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        FormalParameters::boxed(SPAN, FormalParameterKind::FormalParameter, params, None, ast),
+        None,
+        Some(FunctionBody::boxed(SPAN, ArenaVec::new_in(ast), ret_stmts, ast)),
+        ast,
+    ));
+
+    let mut resolve_args = ArenaVec::with_capacity_in(1, ast);
+    resolve_args.push(Argument::from(source_expr));
+    let resolve_call = Expression::CallExpression(CallExpression::boxed(
+        SPAN,
+        Expression::StaticMemberExpression(StaticMemberExpression::boxed(
+            SPAN,
+            make_ident_expr(ast, Ident::from("Promise"), SPAN),
+            IdentifierName::new(SPAN, Ident::from("resolve"), ast),
+            false,
+            ast,
+        )),
+        None,
+        resolve_args,
+        false,
+        ast,
+    ));
+    let then_callee = Expression::StaticMemberExpression(StaticMemberExpression::boxed(
+        SPAN,
+        resolve_call,
+        IdentifierName::new(SPAN, Ident::from("then"), ast),
+        false,
+        ast,
+    ));
+    let mut then_args = ArenaVec::with_capacity_in(1, ast);
+    then_args.push(Argument::from(cb));
+    Expression::CallExpression(CallExpression::boxed(
+        SPAN,
+        then_callee,
+        None,
+        then_args,
+        false,
+        ast,
+    ))
+}
+
+fn make_star_export_stmt<'a>(ast: &AstBuilder<'a>, var_name: Ident<'a>) -> Statement<'a> {
+    // if (var_name != null) {
+    //   Object.keys(var_name).forEach(function (key) {
+    //     if (key === "default" || key === "__esModule") return;
+    //     if (Object.prototype.hasOwnProperty.call(exports, key)) return;
+    //     Object.defineProperty(exports, key, { enumerable: true, get: function () { return var_name[key]; } });
+    //   });
+    // }
+    let key_ident = Ident::from("key");
+
+    let eq_default = Expression::BinaryExpression(BinaryExpression::boxed(
+        SPAN,
+        make_ident_expr(ast, key_ident, SPAN),
+        BinaryOperator::StrictEquality,
+        Expression::StringLiteral(StringLiteral::boxed(
+            SPAN,
+            JSStr::from("default"),
+            None,
+            ast,
+        )),
+        ast,
+    ));
+    let eq_esmod = Expression::BinaryExpression(BinaryExpression::boxed(
+        SPAN,
+        make_ident_expr(ast, key_ident, SPAN),
+        BinaryOperator::StrictEquality,
+        Expression::StringLiteral(StringLiteral::boxed(
+            SPAN,
+            JSStr::from("__esModule"),
+            None,
+            ast,
+        )),
+        ast,
+    ));
+    let if1 = Statement::IfStatement(IfStatement::boxed(
+        SPAN,
+        Expression::LogicalExpression(LogicalExpression::boxed(
+            SPAN,
+            eq_default,
+            LogicalOperator::Or,
+            eq_esmod,
+            ast,
+        )),
+        Statement::ReturnStatement(ReturnStatement::boxed(SPAN, None, ast)),
+        None,
+        ast,
+    ));
+
+    let hop_callee = Expression::StaticMemberExpression(StaticMemberExpression::boxed(
+        SPAN,
+        Expression::StaticMemberExpression(StaticMemberExpression::boxed(
+            SPAN,
+            Expression::StaticMemberExpression(StaticMemberExpression::boxed(
+                SPAN,
+                make_ident_expr(ast, Ident::from("Object"), SPAN),
+                IdentifierName::new(SPAN, Ident::from("prototype"), ast),
+                false,
+                ast,
+            )),
+            IdentifierName::new(SPAN, Ident::from("hasOwnProperty"), ast),
+            false,
+            ast,
+        )),
+        IdentifierName::new(SPAN, Ident::from("call"), ast),
+        false,
+        ast,
+    ));
+    let mut hop_args = ArenaVec::with_capacity_in(2, ast);
+    hop_args.push(Argument::from(make_ident_expr(
+        ast,
+        Ident::from("exports"),
+        SPAN,
+    )));
+    hop_args.push(Argument::from(make_ident_expr(ast, key_ident, SPAN)));
+    let if2 = Statement::IfStatement(IfStatement::boxed(
+        SPAN,
+        Expression::CallExpression(CallExpression::boxed(
+            SPAN, hop_callee, None, hop_args, false, ast,
+        )),
+        Statement::ReturnStatement(ReturnStatement::boxed(SPAN, None, ast)),
+        None,
+        ast,
+    ));
+
+    let val_expr = Expression::ComputedMemberExpression(ComputedMemberExpression::boxed(
+        SPAN,
+        make_ident_expr(ast, var_name, SPAN),
+        make_ident_expr(ast, key_ident, SPAN),
+        false,
+        ast,
+    ));
+    let mut ret_stmts = ArenaVec::with_capacity_in(1, ast);
+    ret_stmts.push(Statement::ReturnStatement(ReturnStatement::boxed(
+        SPAN,
+        Some(val_expr),
+        ast,
+    )));
+    let getter_fn = Expression::FunctionExpression(Function::boxed(
+        SPAN,
+        FunctionType::FunctionExpression,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        FormalParameters::boxed(
+            SPAN,
+            FormalParameterKind::FormalParameter,
+            ArenaVec::new_in(ast),
+            None,
+            ast,
+        ),
+        None,
+        Some(FunctionBody::boxed(SPAN, ArenaVec::new_in(ast), ret_stmts, ast)),
+        ast,
+    ));
+    let mut desc_props = ArenaVec::with_capacity_in(2, ast);
+    desc_props.push(ObjectPropertyKind::ObjectProperty(ObjectProperty::boxed(
+        SPAN,
+        PropertyKey::StaticIdentifier(IdentifierName::boxed(
+            SPAN,
+            Ident::from("enumerable"),
+            ast,
+        )),
+        Expression::BooleanLiteral(BooleanLiteral::boxed(SPAN, true, ast)),
+        false,
+        ast,
+    )));
+    desc_props.push(ObjectPropertyKind::ObjectProperty(ObjectProperty::boxed(
+        SPAN,
+        PropertyKey::StaticIdentifier(IdentifierName::boxed(SPAN, Ident::from("get"), ast)),
+        getter_fn,
+        false,
+        ast,
+    )));
+    let def_stmt = make_define_property_stmt(
+        ast,
+        make_ident_expr(ast, key_ident, SPAN),
+        Expression::ObjectExpression(ObjectExpression::boxed(SPAN, desc_props, ast)),
+    );
+
+    let mut body_stmts = ArenaVec::with_capacity_in(3, ast);
+    body_stmts.push(if1);
+    body_stmts.push(if2);
+    body_stmts.push(def_stmt);
+
+    let mut params = ArenaVec::with_capacity_in(1, ast);
+    params.push(FormalParameter::new(
+        SPAN,
+        ArenaVec::new_in(ast),
+        BindingPattern::BindingIdentifier(BindingIdentifier::boxed(SPAN, key_ident, ast)),
+        None,
+        None,
+        false,
+        None,
+        false,
+        false,
+        ast,
+    ));
+    let cb = Expression::FunctionExpression(Function::boxed(
+        SPAN,
+        FunctionType::FunctionExpression,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        FormalParameters::boxed(SPAN, FormalParameterKind::FormalParameter, params, None, ast),
+        None,
+        Some(FunctionBody::boxed(SPAN, ArenaVec::new_in(ast), body_stmts, ast)),
+        ast,
+    ));
+
+    let mut keys_args = ArenaVec::with_capacity_in(1, ast);
+    keys_args.push(Argument::from(make_ident_expr(ast, var_name, SPAN)));
+    let keys_call = Expression::CallExpression(CallExpression::boxed(
+        SPAN,
+        Expression::StaticMemberExpression(StaticMemberExpression::boxed(
+            SPAN,
+            make_ident_expr(ast, Ident::from("Object"), SPAN),
+            IdentifierName::new(SPAN, Ident::from("keys"), ast),
+            false,
+            ast,
+        )),
+        None,
+        keys_args,
+        false,
+        ast,
+    ));
+    let mut fe_args = ArenaVec::with_capacity_in(1, ast);
+    fe_args.push(Argument::from(cb));
+    let foreach_stmt = Statement::ExpressionStatement(ExpressionStatement::boxed(
+        SPAN,
+        Expression::CallExpression(CallExpression::boxed(
+            SPAN,
+            Expression::StaticMemberExpression(StaticMemberExpression::boxed(
+                SPAN,
+                keys_call,
+                IdentifierName::new(SPAN, Ident::from("forEach"), ast),
+                false,
+                ast,
+            )),
+            None,
+            fe_args,
+            false,
+            ast,
+        )),
+        ast,
+    ));
+
+    let guard_test = Expression::BinaryExpression(BinaryExpression::boxed(
+        SPAN,
+        make_ident_expr(ast, var_name, SPAN),
+        BinaryOperator::Inequality,
+        Expression::NullLiteral(NullLiteral::boxed(SPAN, ast)),
+        ast,
+    ));
+    Statement::IfStatement(IfStatement::boxed(SPAN, guard_test, foreach_stmt, None, ast))
+}
+
+fn collect_binding_symbols<'a>(pat: &BindingPattern<'a>, out: &mut impl FnMut(Ident<'a>, SymbolId)) {
     match pat {
         BindingPattern::BindingIdentifier(id) => {
             if let Some(sym) = id.symbol_id.get() {
-                out.push((id.name.to_string(), sym));
+                out(id.name, sym);
             }
         }
         BindingPattern::ObjectPattern(obj) => {
@@ -811,15 +1825,11 @@ fn eval_static_string_expr(expr: &Expression<'_>) -> Option<String> {
     }
 }
 
-fn js_str_to_string(s: oxc_str::JSStr<'_>) -> String {
-    s.as_str().map(str::to_string).unwrap_or_default()
-}
-
-fn module_export_name_str(name: &ModuleExportName<'_>) -> String {
+fn module_export_name_js<'a>(name: &ModuleExportName<'a>) -> JSStr<'a> {
     match name {
-        ModuleExportName::IdentifierName(id) => id.name.to_string(),
-        ModuleExportName::IdentifierReference(id) => id.name.to_string(),
-        ModuleExportName::StringLiteral(s) => js_str_to_string(s.value),
+        ModuleExportName::IdentifierName(id) => JSStr::from(id.name.as_str()),
+        ModuleExportName::IdentifierReference(id) => JSStr::from(id.name.as_str()),
+        ModuleExportName::StringLiteral(s) => s.value,
     }
 }
 
@@ -830,87 +1840,4 @@ fn is_valid_js_ident(s: &str) -> bool {
         _ => return false,
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-}
-
-fn member_access(obj: &str, prop: &str) -> String {
-    if is_valid_js_ident(prop) {
-        format!("{obj}.{prop}")
-    } else {
-        format!("{obj}[{}]", serde_json::to_string(prop).unwrap())
-    }
-}
-
-fn export_lhs(exported: &str) -> String {
-    member_access("exports", exported)
-}
-
-fn export_assign(exported: &str, local: &str) -> String {
-    format!("{} = {local};", export_lhs(exported))
-}
-
-fn define_getter_line(exported: &str, value_expr: &str) -> String {
-    format!(
-        "Object.defineProperty(exports, {}, {{ enumerable: true, get: function () {{ return {value_expr}; }} }});",
-        serde_json::to_string(exported).unwrap()
-    )
-}
-
-fn parse_expr<'a>(allocator: &'a Allocator, src: &str) -> Expression<'a> {
-    let s = allocator.alloc_str(src);
-    let mut expr = Parser::new(allocator, s, SourceType::cjs())
-        .parse_expression()
-        .expect("internal CJS expression must parse");
-    ZeroSpans.visit_expression(&mut expr);
-    expr
-}
-
-fn parse_stmt<'a>(allocator: &'a Allocator, src: &str) -> Statement<'a> {
-    let s = allocator.alloc_str(src);
-    let mut stmt = Parser::new(allocator, s, SourceType::cjs())
-        .parse()
-        .program
-        .body
-        .into_iter()
-        .next()
-        .expect("internal CJS statement must parse");
-    ZeroSpans.visit_statement(&mut stmt);
-    stmt
-}
-
-struct ZeroSpans;
-impl<'a> VisitMut<'a> for ZeroSpans {
-    fn visit_span(&mut self, span: &mut Span) {
-        *span = Span::default();
-    }
-}
-
-/// Stamp the original source `Span` onto a freshly parsed synthetic expression so
-/// `oxc_codegen` maps rewritten imported references back to their exact source line.
-fn stamp_expr_span(expr: &mut Expression<'_>, span: Span) {
-    match expr {
-        Expression::StaticMemberExpression(m) => {
-            m.span = span;
-            stamp_expr_span(&mut m.object, span);
-            m.property.span = span;
-        }
-        Expression::ComputedMemberExpression(m) => {
-            m.span = span;
-            stamp_expr_span(&mut m.object, span);
-            stamp_expr_span(&mut m.expression, span);
-        }
-        Expression::ParenthesizedExpression(p) => {
-            p.span = span;
-            stamp_expr_span(&mut p.expression, span);
-        }
-        Expression::SequenceExpression(s) => {
-            s.span = span;
-            for e in &mut s.expressions {
-                stamp_expr_span(e, span);
-            }
-        }
-        Expression::Identifier(id) => id.span = span,
-        Expression::NumericLiteral(n) => n.span = span,
-        Expression::StringLiteral(s) => s.span = span,
-        _ => {}
-    }
 }

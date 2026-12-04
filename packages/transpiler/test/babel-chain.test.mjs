@@ -148,3 +148,164 @@ test('ESM live bindings, hoisted functions, and circular imports work at runtime
   new Function('exports', 'module', 'require', uOut)(uMod.exports, uMod, (s) => (s === './counter' ? cMod.exports : {}));
   assert.deepEqual(uMod.exports.run(), [0, 1, 10]);
 });
+
+test('anonymous default export function and class preserve imports, JSX, and live bindings at runtime', async () => {
+  const fnOut = await plain(
+    "import { mul } from './math';\nexport let calls = 0;\nexport default function(n) { calls++; return mul(n, 3); }",
+    '/app/src/anonFn.js',
+  );
+  const fnMod = { exports: {} };
+  new Function('exports', 'module', 'require', fnOut)(fnMod.exports, fnMod, (s) =>
+    s === './math' ? { mul: (a, b) => a * b } : {},
+  );
+  assert.equal(fnMod.exports.default(4), 12);
+  assert.equal(fnMod.exports.calls, 1);
+
+  const clsOut = await plain(
+    "import { tag } from './tag';\nexport let created = 0;\nexport default class { constructor() { created++; } label() { return tag('ok'); } }",
+    '/app/src/anonCls.js',
+  );
+  const clsMod = { exports: {} };
+  new Function('exports', 'module', 'require', clsOut)(clsMod.exports, clsMod, (s) =>
+    s === './tag' ? { tag: (v) => `[${v}]` } : {},
+  );
+  const inst = new clsMod.exports.default();
+  assert.equal(inst.label(), '[ok]');
+  assert.equal(clsMod.exports.created, 1);
+});
+
+test('dynamic import(expr) preserves this, arguments, await, super, and synchronous evaluation order', async () => {
+  const src = `
+export class Base { getPath() { return './super'; } }
+export class Child extends Base {
+  constructor(path) { super(); this.path = path; }
+  loadThis() { return import(this.path); }
+  loadArgs() { return import(arguments[0]); }
+  async loadAwait(fn) { return import(await fn()); }
+  loadSuper() { return import(super.getPath()); }
+}
+export function loadOrder() {
+  let p = './first';
+  const r = import(p);
+  p = './second';
+  return r;
+}
+`;
+  const out = await plain(src, '/app/src/dyn.js');
+  const mod = { exports: {} };
+  const req = (id) => ({ __esModule: true, id });
+  new Function('exports', 'module', 'require', out)(mod.exports, mod, req);
+
+  const child = new mod.exports.Child('./this');
+  assert.equal((await child.loadThis()).id, './this');
+  assert.equal((await child.loadArgs('./args')).id, './args');
+  assert.equal((await child.loadAwait(async () => './awaited')).id, './awaited');
+  assert.equal((await child.loadSuper()).id, './super');
+  assert.equal((await mod.exports.loadOrder()).id, './first');
+});
+
+test('use client directive keeps use strict, export-before-import works, and prefix collision is avoided', async () => {
+  const clientOut = await plain('"use client";\nexport const x = 1;', '/app/src/c.tsx');
+  assert.match(clientOut, /^"use strict";\n"use client";/);
+
+  const reOut = await plain("export { val };\nimport { val } from './a';", '/app/src/re.js');
+  const aExports = { val: 1 };
+  const reMod = { exports: {} };
+  new Function('exports', 'module', 'require', reOut)(reMod.exports, reMod, () => aExports);
+  assert.equal(reMod.exports.val, 1);
+  aExports.val = 99;
+  assert.equal(reMod.exports.val, 99);
+
+  const prefixOut = await plain('export function fooBar() { return 1; }\nexport let foo = 2;', '/app/src/p.js');
+  assert.match(prefixOut, /exports\.foo = void 0;/);
+});
+
+test('live bindings work for for-of, for-in, for-await-of, and var redeclarations', async () => {
+  const src = `
+export let a = 0;
+export let b = '';
+export let c = 0;
+export var v = 1;
+var v = 2;
+export function runSync() {
+  for (a of [10, 20]) ;
+  for (b in { k1: 1, k2: 2 }) ;
+  for ({ c } of [{ c: 7 }, { c: 8 }]) ;
+}
+export async function runAsync() {
+  async function* gen() { yield 30; yield 40; }
+  for await (a of gen()) ;
+}
+`;
+  const out = await plain(src, '/app/src/loops.js');
+  const mod = { exports: {} };
+  new Function('exports', 'module', 'require', out)(mod.exports, mod, () => ({}));
+  assert.equal(mod.exports.v, 2);
+  mod.exports.runSync();
+  assert.equal(mod.exports.a, 20);
+  assert.equal(mod.exports.b, 'k2');
+  assert.equal(mod.exports.c, 8);
+  await mod.exports.runAsync();
+  assert.equal(mod.exports.a, 40);
+});
+
+test('parenthesized calls, optional calls, and tagged templates do not leak module namespace as this', async () => {
+  const src = "import { getThis, tag } from './m';\nexport const res = () => [(getThis)(), (getThis)?.(), (tag)`hi`];";
+  const out = await plain(src, '/app/src/parens.js');
+  const mod = { exports: {} };
+  const mExports = {
+    getThis() {
+      'use strict';
+      return this;
+    },
+    tag(strings) {
+      'use strict';
+      return [this, strings[0]];
+    },
+  };
+  new Function('exports', 'module', 'require', out)(mod.exports, mod, () => mExports);
+  const [t1, t2, [t3, str]] = mod.exports.res();
+  assert.equal(t1, undefined);
+  assert.equal(t2, undefined);
+  assert.equal(t3, undefined);
+  assert.equal(str, 'hi');
+});
+
+test('hashbang, top-level CJS return, null star export, and decorator rejection work cleanly', async () => {
+  const hbOut = await plain('#!/usr/bin/env node\nexport const ok = 42;', '/app/src/cli.js');
+  const hbMod = { exports: {} };
+  new Function('exports', 'module', 'require', hbOut)(hbMod.exports, hbMod, () => ({}));
+  assert.equal(hbMod.exports.ok, 42);
+
+  const retOut = await plain('if (true) { module.exports = 7; return; }\nmodule.exports = 9;', '/app/src/cjs.js');
+  const retMod = { exports: {} };
+  new Function('exports', 'module', 'require', retOut)(retMod.exports, retMod, () => ({}));
+  assert.equal(retMod.exports, 7);
+
+  const starOut = await plain("export * from './null';", '/app/src/star.js');
+  const starMod = { exports: {} };
+  new Function('exports', 'module', 'require', starOut)(starMod.exports, starMod, () => null);
+  assert.equal(starMod.exports.__esModule, true);
+
+  await assert.rejects(
+    () => transformBabel({ code: '@dec class A {}', filepath: '/app/src/dec.ts', config: PLAIN_BABEL_CONFIG }),
+    /Decorators syntax is not supported/,
+  );
+  await assert.rejects(
+    () => transformBabel({ code: 'class A { accessor x = 1; }', filepath: '/app/src/acc.ts', config: PLAIN_BABEL_CONFIG }),
+    /Decorators syntax is not supported/,
+  );
+});
+
+test('WASM trap / stack overflow auto-recovers so subsequent transforms succeed cleanly', async () => {
+  const deep = `export const x = ${'('.repeat(3000)}1${')'.repeat(3000)};`;
+  await assert.rejects(() =>
+    transformBabel({ code: deep, filepath: '/app/src/deep.js', config: PLAIN_BABEL_CONFIG }),
+  );
+  const ok = await transformBabel({
+    code: 'export const ok = 42;',
+    filepath: '/app/src/ok.js',
+    config: PLAIN_BABEL_CONFIG,
+  });
+  assert.match(ok.code, /exports\.ok = ok;/);
+});

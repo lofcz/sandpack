@@ -1,8 +1,16 @@
 import { CompilationError } from '../../../errors/CompilationError';
 import { ITranspilationContext, ITranspilationResult, Transformer } from '../Transformer';
 import type * as CssLoader from './css-loader';
-import { analyzeCss } from '@lofcz/transpiler/css';
+import { analyzeCss, cssModuleSpecifiers } from '@lofcz/transpiler/css';
 import { pageCssUrls } from './urls';
+
+const BROWSER_URL_RE = /^(?:https?:|data:|blob:|\/\/|#)/i;
+
+function hasBundledImport(css: string): boolean {
+  return cssModuleSpecifiers(css).some(
+    (target) => target !== '@tailwindcss/browser' && !BROWSER_URL_RE.test(target),
+  );
+}
 
 export class CSSTransformer extends Transformer {
   private _loader: null | Promise<typeof CssLoader> = null;
@@ -33,7 +41,10 @@ export class CSSTransformer extends Transformer {
       // The loader owns parsing the complete CSS import graph, including compiler
       // directives in imported stylesheets. Pass the original source into it.
       // A CSS module's class names are renamed by the engine.
-      if (analysis.requiresResolution || ctx.module.filepath.endsWith('.module.css')) {
+      const needsBundling =
+        (analysis as { requiresBundling?: boolean }).requiresBundling ??
+        (analysis.requiresResolution && hasBundledImport(analysis.css));
+      if (needsBundling || ctx.module.filepath.endsWith('.module.css')) {
         return await (await this.getLoader()).default(ctx);
       }
       const ready = analysis.requiresTailwind && !analysis.tailwindImports.length

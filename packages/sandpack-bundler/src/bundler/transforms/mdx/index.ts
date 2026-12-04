@@ -4,7 +4,6 @@ import { ITranspilationContext, ITranspilationResult, Transformer } from '../Tra
 import { BundlerError } from '../../../errors/BundlerError';
 import {VFileMessage} from 'vfile-message'
 import type { PluggableList } from 'unified';
-import { parseFrontmatter } from '../../frontmatter';
 
 export class MDXTransformer extends Transformer {
 
@@ -20,6 +19,7 @@ export class MDXTransformer extends Transformer {
   }
 
   async transform(ctx: ITranspilationContext, config: any): Promise<ITranspilationResult> {
+    const { parseFrontmatter } = await import('../../frontmatter');
     const {content} = parseFrontmatter(ctx.code);
     const file = {
       path: ctx.module.filepath,

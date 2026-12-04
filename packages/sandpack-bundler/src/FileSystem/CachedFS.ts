@@ -96,6 +96,7 @@ export class CachedFS {
         this.fileCache.delete(normalized);
         this.bytesCache.delete(normalized);
         this.isFileCache.delete(normalized);
+        if (isUnderApp(normalized)) this.knownAppPaths = null;
         this.pendingChanges.add(normalized);
         this.onFileChangedEmitter.fire({
           path: normalized,
@@ -121,7 +122,7 @@ export class CachedFS {
       this.fileCache.delete(normalized);
       this.bytesCache.delete(normalized);
       this.isFileCache.delete(normalized);
-      if (normalized.startsWith('/app/')) this.knownAppPaths = null;
+      if (isUnderApp(normalized)) this.knownAppPaths = null;
       this.pendingChanges.add(normalized);
       this.onFileChangedEmitter.fire({ path: normalized, eventType: 'change' });
     }
@@ -136,6 +137,18 @@ export class CachedFS {
 
   resetCache(): void {
     this.isFileCache = new Map();
+  }
+
+  /**
+   * Clear cached file existence results outside `/node_modules/` so incremental
+   * HMR edits preserve immutable package stat results while re-probing app files.
+   */
+  resetAppCache(): void {
+    for (const path of this.isFileCache.keys()) {
+      if (!path.startsWith('/node_modules/')) {
+        this.isFileCache.delete(path);
+      }
+    }
   }
 
   /** Forget everything cached under `prefix` (a package rolled back by a
@@ -274,7 +287,8 @@ export class CachedFS {
   }
 
   async isFileAsync(path: string): Promise<boolean> {
-    if (this.fileCache.has(path)) {
+    const normalized = path.startsWith('/') ? path : `/${path}`;
+    if (this.fileCache.has(path) || this.fileCache.has(normalized)) {
       return true;
     }
 
@@ -283,9 +297,10 @@ export class CachedFS {
       return cached;
     }
 
-    if (this.knownAppPaths !== null && path.startsWith('/app/') && !this.knownAppPaths.has(path)) {
-      this.isFileCache.set(path, false);
-      return false;
+    if (this.knownAppPaths !== null && isUnderApp(normalized)) {
+      const exists = this.knownAppPaths.has(normalized);
+      this.isFileCache.set(path, exists);
+      return exists;
     }
 
     try {
@@ -303,6 +318,11 @@ export class CachedFS {
       return false;
     }
   }
+}
+
+/** True for paths inside the mounted `/app` repository root. */
+function isUnderApp(path: string): boolean {
+  return path.startsWith('/app/');
 }
 
 /** True for a genuine filesystem "not found" (vs a transient/unexpected error). */

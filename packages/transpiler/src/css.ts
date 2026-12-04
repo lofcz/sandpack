@@ -15,6 +15,8 @@ export interface CssAnalysis {
   requiresTailwind: boolean;
   /** Local/package imports and relative url() values need the CSS resolver. */
   requiresResolution: boolean;
+  /** Non-browser @import at-rules need full CSS bundling (plain url() references do not). */
+  requiresBundling: boolean;
   /** Compiler-ready CSS; unrelated source bytes and import order are preserved. */
   css: string;
   /** Framework imports with parsed module targets normalized for the compiler. */
@@ -130,6 +132,7 @@ export function analyzeCss(source: string): CssAnalysis {
   const result: CssAnalysis = {
     requiresTailwind: false,
     requiresResolution: false,
+    requiresBundling: false,
     css: source,
     tailwindImports: [],
     resolverCss: source,
@@ -182,6 +185,7 @@ export function analyzeCss(source: string): CssAnalysis {
         resolverEdits.push({ start, end, text: `@import ${generate({ type: 'String', value: marker })};` });
       } else if (node.block || !browserUrl(target)) {
         result.requiresResolution = true;
+        result.requiresBundling = true;
       }
     }
     if (name === 'tailwind') {

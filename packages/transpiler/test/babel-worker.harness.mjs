@@ -26,8 +26,9 @@ const FIXTURES_DIR = join(HERE, 'fixtures');
 const ENTRY = join(WORKER_DIR, 'babel-worker.js');
 const CHANNEL = 'sandpack-babel';
 
-function loadWorker() {
+function loadWorker(overrides = {}) {
   const listeners = { message: [], error: [] };
+  const posted = [];
   const context = {
     console,
     setTimeout,
@@ -41,16 +42,16 @@ function loadWorker() {
     Int32Array,
     DataView,
     ArrayBuffer,
-    location: { href: 'https://worker.local/babel-worker.js' },
+    location: { href: overrides.href ?? 'https://worker.local/babel-worker.js' },
     fetch: async (u) => {
-      const name = new URL(String(u)).pathname.replace(/^.*\//, '');
+      const name = new URL(String(u), 'https://worker.local/').pathname.replace(/^.*\//, '');
       const buf = readFileSync(resolve(WORKER_DIR, name));
       return {
         ok: true,
         status: 200,
+        bodyUsed: false,
         headers: { get: () => (name.endsWith('.wasm') ? 'application/wasm' : 'application/javascript') },
         arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
-        clone() { return this; },
       };
     },
     atob: (s) => Buffer.from(s, 'base64').toString('binary'),
@@ -77,10 +78,13 @@ function loadWorker() {
     const i = a.indexOf(cb);
     if (i >= 0) a.splice(i, 1);
   };
-  context.postMessage = () => {};
+  context.postMessage = (msg) => {
+    posted.push(msg);
+    overrides.onPostMessage?.(msg);
+  };
   vm.createContext(context);
   vm.runInContext(readFileSync(ENTRY, 'utf8'), context, { filename: ENTRY });
-  return listeners;
+  return { listeners, posted };
 }
 
 function adapt(port) {
@@ -97,13 +101,13 @@ function adapt(port) {
 
 // Spawn the classic worker in the vm shim, complete the handshake, and return a
 // `{ request, close }` pair that speaks the WorkerMessageBus wire protocol.
-function openWorker() {
+function openWorker(overrides = {}) {
   assert.ok(
     existsSync(ENTRY),
     `worker bundle missing at ${ENTRY} — run "npm run build" first`,
   );
 
-  const listeners = loadWorker();
+  const { listeners, posted } = loadWorker(overrides);
   const { port1: parentPort, port2: workerPort } = new MessageChannel();
 
   // deliver the one-time connect handshake carrying the worker's port
@@ -129,7 +133,13 @@ function openWorker() {
       parentPort.postMessage({ channel: CHANNEL, id, method, params });
     });
 
-  return { request, close: () => parentPort.close() };
+  const dispatchMessage = (data) => {
+    for (const cb of listeners.message.slice()) {
+      cb({ data });
+    }
+  };
+
+  return { request, dispatchMessage, posted, close: () => parentPort.close() };
 }
 
 test('prebuilt classic worker compiles TS+JSX and collects deps over the MessagePort', async () => {
@@ -214,4 +224,54 @@ test('worker `mdx-compile` surfaces a positioned error for malformed MDX', async
     },
   );
   close();
+});
+
+test('worker recovers synchronously from WASM trap (3000 nested parens) and compiles the next file cleanly', async () => {
+  const { request, close } = openWorker();
+  try {
+    const deep = `export const x = ${'('.repeat(3000)}1${')'.repeat(3000)};`;
+    await assert.rejects(() =>
+      request('transform', {
+        code: deep,
+        filepath: '/app/deep.js',
+        config: { presets: ['react'], plugins: [] },
+      }),
+    );
+    const recovered = await request('transform', {
+      code: 'export const ok = 42;',
+      filepath: '/app/ok.ts',
+      config: { presets: ['react'], plugins: [] },
+    });
+    assert.match(recovered.code, /exports\.ok = ok;/);
+  } finally {
+    close();
+  }
+});
+
+test('worker supports blob: self.location.href and prewarm populates in-memory LRU without IndexedDB', async () => {
+  let resolvePrewarm;
+  const prewarmDone = new Promise((r) => { resolvePrewarm = r; });
+  const { request, dispatchMessage, close } = openWorker({
+    href: 'blob:https://worker.local/550e8400-e29b-41d4-a716-446655440000',
+    onPostMessage(msg) {
+      if (msg?.type === 'prewarm-done') resolvePrewarm(msg);
+    },
+  });
+  try {
+    const file = {
+      code: "import { x } from 'pkg-a';\nexport const v = x;",
+      filepath: '/app/a.ts',
+      config: { presets: ['react'], plugins: [] },
+    };
+    dispatchMessage({ type: 'prewarm', id: 'pw-1', files: [file] });
+    const done = await prewarmDone;
+    assert.equal(done.id, 'pw-1');
+    assert.deepEqual([...done.specifiers], ['pkg-a']);
+
+    // Follow-up request hits the in-memory LRU populated by prewarm
+    const res = await request('transform', file);
+    assert.match(res.code, /require\("pkg-a"\)/);
+  } finally {
+    close();
+  }
 });

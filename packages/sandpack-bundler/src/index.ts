@@ -85,6 +85,7 @@ class SandpackInstance {
   private template!: string;
   private lastHeight: number = 0;
   private resizePollingTimer: NodeJS.Timer | undefined;
+  private resizeRafId: number | null = null;
   private mutationWatcher = new DocumentMutationWatcher(() => this.sendResizeEvent(), 300);
   private readyPromise: Promise<void>;
 
@@ -367,8 +368,9 @@ class SandpackInstance {
       this.bundler.fs.hydrateAppPaths(initConfig.appPaths);
     }
 
-    // Kick off the initial compile immediately (no 50 ms edit debounce on cold boot).
-    void this.runCompile();
+    // Kick off the initial compile immediately (no 50 ms edit debounce on cold boot),
+    // through the debouncer so any fs-change arriving mid-boot queues behind it.
+    this.compileDebouncer.runNow(() => this.runCompile());
   }
 
   // SDK_PACKAGING_SPEC §6 — announce the wire protocol the SDK speaks so the host
@@ -546,7 +548,7 @@ class SandpackInstance {
     }
   }
 
-  sendResizeEvent = () => {
+  private flushResizeEvent = () => {
     const height = getDocumentHeight();
 
     if (this.lastHeight !== height) {
@@ -554,6 +556,19 @@ class SandpackInstance {
     }
 
     this.lastHeight = height;
+  };
+
+  sendResizeEvent = () => {
+    if (typeof requestAnimationFrame === 'function') {
+      if (this.resizeRafId !== null) return;
+      this.resizeRafId = requestAnimationFrame(() => {
+        this.resizeRafId = null;
+        this.flushResizeEvent();
+      });
+      return;
+    }
+
+    this.flushResizeEvent();
   };
 
   initResizeEvent() {
@@ -679,6 +694,14 @@ class SandpackInstance {
 
   dispose() {
     this.mutationWatcher.stop();
+    if (this.resizePollingTimer) {
+      clearInterval(this.resizePollingTimer as NodeJS.Timeout);
+      this.resizePollingTimer = undefined;
+    }
+    if (this.resizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
     this.disposableStore.dispose();
   }
 }
