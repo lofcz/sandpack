@@ -24,14 +24,17 @@
 // handed into the sandboxed iframe so the iframe can drop `allow-same-origin` and
 // transform requests flow directly.
 import { bindWorkerMessageBus } from '@immediately-run/worker-transport';
-import { transformBabel, compileMdx, type ITransformData } from '../src/babel/worker-api';
+import { cachedTransform, transformBabel, compileMdx, type ITransformData } from '../src/babel/worker-api';
 
 bindWorkerMessageBus(self, {
   channel: 'sandpack-babel',
   handleRequest: (method, data) => {
     switch (method) {
       case 'transform':
-        return transformBabel(data as ITransformData);
+        // The worker's origin is the host's, so what it compiled is kept across
+        // previews and sessions (see transform-cache.ts); the page it answers
+        // has no storage of its own.
+        return cachedTransform(data as ITransformData, transformBabel);
       case 'mdx-compile': {
         // Returns the compiled JSX program string; throws `MdxCompileError` on a
         // malformed source. The transport serializes the error's own `line`/`column`
